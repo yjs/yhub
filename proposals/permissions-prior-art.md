@@ -1,5 +1,9 @@
 # Permissions: prior art
 
+- Status: implemented
+- Created: 2026-08-24
+- Last updated: 2026-08-24
+
 Research notes backing [permissions.md](./permissions.md). Six surveys: Zanzibar-family systems,
 realtime-collaboration platforms, capability-token models, tag/label-intersection architectures,
 policy-combination semantics, and access-level encodings / bulk enumeration.

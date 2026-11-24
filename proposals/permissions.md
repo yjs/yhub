@@ -1,6 +1,10 @@
 # Permissions
 
-Status: accepted; schemas and merges are implemented (`src/permissions.js`, importable as
+- Status: implemented
+- Created: 2026-08-24
+- Last updated: 2026-11-13
+
+Accepted; schemas and merges are implemented (`src/permissions.js`, importable as
 `@y/hub/permissions`), enforcement is wired through the server. Replaces `AccessType`
 (`'r'|'rw'|null`), `readAuthInfo` / `getAccessType` / `getOrgAccessType` / `getGlobalAccessType`
 (the plugin is now `createAuthPlugin({ authenticate, get[Scope]Permissions,

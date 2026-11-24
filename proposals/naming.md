@@ -1,6 +1,10 @@
 # Naming
 
-Status: decided for the tier names (org / **document** / branch; "room" retired; permission
+- Status: implemented
+- Created: 2026-08-24
+- Last updated: 2026-11-13
+
+Decided for the tier names (org / **document** / branch; "room" retired; permission
 ordering **global → org → branch → doc**); the subdocuments concept (§5) remains a sketch. Names
 the content hierarchy that [permissions.md](./permissions.md) builds on.
 

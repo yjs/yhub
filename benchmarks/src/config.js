@@ -143,6 +143,11 @@ export const config = {
     joinRates: [5, 25, 100],
     /** Y3.2: cells in one agent flush. Full scale: [100, 1000, 10000, 100000] */
     batchCells: [100, 1000, 10000],
+    /**
+     * Y3.5: cells per message of a flush. There an agent sends its flush as
+     * messages of at most 1 KB instead of one update: 20 cells are about 0.85 KB.
+     */
+    flushMessageCells: 20,
     /** Y3.1: single-cell updates one client sends */
     singleEdits: 500,
     /** Y3.3-Y3.5: writers, and updates per second each writer emits */
@@ -152,10 +157,11 @@ export const config = {
      * Y3.5 only: the most agents that flush into one document at once.
      *
      * Every agent is also a subscriber, and a server delivers a burst as one
-     * batch: M agents flushing F bytes each put one frame of M × F bytes into
-     * the send buffer of each of the M sockets. With the largest `batchCells`
-     * (413 KB) that is 4 GB at 100 agents and 17 GB at 200, and the load
-     * generator receives all of it.
+     * batch: M agents flushing F bytes each put about M × F bytes, in a few
+     * frames, into the send buffer of each of the M sockets. That a flush
+     * arrives as messages of 1 KB (`flushMessageCells`) does not change it.
+     * With the largest `batchCells` (422 KB per flush) that is 4 GB at 100
+     * agents and 17 GB at 200, and the load generator receives all of it.
      */
     flushStormMax: 100,
     /** Y4.3: presence ticks per second per client */

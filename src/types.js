@@ -624,13 +624,20 @@ export const $cors = s.$object({
  */
 
 /**
+ * The urls of a cluster's nodes or of sentinels: one, or a list. yhub asks them one after the
+ * other until one answers, and learns the other nodes or sentinels from it. The user, the
+ * password, the database and `rediss:` are those of the first url.
+ */
+const $seedUrls = /** @type {s.Schema<string|Array<string>>} */ (s.$union(s.$string, s.$custom(o => s.$array(s.$string).check(o) && o.length > 0)))
+
+/**
  * What the redis config of every mode holds.
  */
 const redisShared = {
   /**
-   * Where yhub connects first. What it names depends on `mode`: the node, one node of the
-   * cluster, or one sentinel. Its user, password and database are those of the redis nodes in
-   * every mode, and `rediss:` turns on TLS for every connection.
+   * Where yhub connects first. What it names depends on `mode`: the node, nodes of the cluster,
+   * or sentinels. Its user, password and database are those of the redis nodes in every mode,
+   * and `rediss:` turns on TLS for every connection.
    */
   url: s.$string,
   /**
@@ -686,17 +693,20 @@ export const $redisConfig = s.$union(
   s.$object({
     ...redisShared,
     /**
-     * A redis cluster. `url` names one of its nodes, from which the client discovers the others.
+     * A redis cluster. `url` names one of its nodes, or several, from which the client discovers
+     * the others.
      */
-    mode: s.$literal('cluster')
+    mode: s.$literal('cluster'),
+    url: $seedUrls
   }),
   s.$object({
     ...redisShared,
     /**
-     * A master that sentinels watch. `url` names one sentinel, from which the client learns the
-     * master and the other sentinels.
+     * A master that sentinels watch. `url` names one sentinel, or several, from which the client
+     * learns the master and the other sentinels.
      */
     mode: s.$literal('sentinel'),
+    url: $seedUrls,
     /**
      * The name of the master in the sentinels' configuration (`sentinel monitor <name> ...`).
      */

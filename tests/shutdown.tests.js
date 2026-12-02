@@ -66,17 +66,16 @@ export const testShutdownOnSigterm = async tc => {
 }
 
 /**
- * yhub requires RESP3. A redis - or a proxy in front of it - that does not speak it answers the
- * `HELLO 3` of the handshake with an error: the process says so and exits, instead of trying
- * again a thousand times.
+ * Start `bin/yhub.js` against a server that refuses the `HELLO 3` of the handshake with the
+ * error `refusal` and answers every other command, and wait for the process to exit.
  *
- * @param {t.TestCase} _tc
+ * @param {string} refusal
+ * @return {Promise<{ exitCode: number|null, output: string }>} what the process logged
  */
-export const testExitsWithoutResp3 = async _tc => {
-  // answers every command, and knows no HELLO
+const startAgainstRefusal = async refusal => {
   const server = net.createServer(socket => {
     socket.on('data', data => {
-      for (const command of data.toString().split('*').slice(1)) socket.write(/hello/i.test(command) ? "-ERR unknown command 'HELLO'\r\n" : '+OK\r\n')
+      for (const command of data.toString().split('*').slice(1)) socket.write(/hello/i.test(command) ? `-${refusal}\r\n` : '+OK\r\n')
     })
     socket.on('error', () => {})
   })
@@ -91,13 +90,44 @@ export const testExitsWithoutResp3 = async _tc => {
       REDIS_MODE: 'standalone',
       REDIS_PREFIX: 'yhub:testing:shutdown'
     },
-    stdio: 'ignore'
+    stdio: ['ignore', 'pipe', 'ignore']
   })
+  let output = ''
+  child.stdout.on('data', chunk => { output += chunk })
   try {
     await promise.until(10_000, () => child.exitCode !== null || child.signalCode !== null)
-    t.assert(child.exitCode === 1)
+    return { exitCode: child.exitCode, output }
   } finally {
     child.kill('SIGKILL')
     server.close()
   }
+}
+
+/**
+ * yhub requires RESP3. A redis - or a proxy in front of it - that does not speak it answers the
+ * `HELLO 3` of the handshake with an error: the process says so and exits, instead of trying
+ * again a thousand times.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testExitsWithoutResp3 = async _tc => {
+  const { exitCode, output } = await startAgainstRefusal("ERR unknown command 'HELLO'")
+  t.assert(exitCode === 1)
+  t.assert(output.includes('redis does not speak RESP3'))
+}
+
+/**
+ * A redis that asks for a password refuses a handshake without one, and one with the wrong one.
+ * The process names the cause and exits: the error of the first case mentions `HELLO`, and must
+ * not be taken for a server that knows no RESP3.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testExitsOnRefusedCredentials = async _tc => {
+  const missing = await startAgainstRefusal('NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time')
+  t.assert(missing.exitCode === 1)
+  t.assert(missing.output.includes('redis asks for a password and redis.url has none') && !missing.output.includes('RESP3'))
+  const wrong = await startAgainstRefusal('WRONGPASS invalid username-password pair or user is disabled.')
+  t.assert(wrong.exitCode === 1)
+  t.assert(wrong.output.includes('redis refused the user or the password of redis.url'))
 }

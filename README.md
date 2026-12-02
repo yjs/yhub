@@ -3,7 +3,7 @@
 > software!**
 
 y/hub is an alternative backend for y-websocket. It only requires a redis
-instance (Redis 7.0 or later, or Valkey 7.2 or later; a single node or a cluster)
+instance (Redis 7.0 or later, or Valkey 7.2 or later; a single node, a cluster or sentinels)
 and a storage provider (S3 or Postgres-compatible).
 
 * **Memory efficient:** The server doesn't maintain a Y.Doc in-memory. It
@@ -197,8 +197,8 @@ connection details for a dev environment that is unique to your checkout (see
 # Redis connection
 REDIS=redis://localhost:6379
 REDIS_PREFIX=yhub                 # Prefix for all Redis keys
-# REDIS_MODE=cluster              # REDIS names one node of a Redis Cluster
-# REDIS_MODE=sentinel             # REDIS names one sentinel, with REDIS_SENTINEL_NAME=<master name>
+# REDIS_MODE=cluster              # REDIS names one node of a Redis Cluster, or several (comma-separated)
+# REDIS_MODE=sentinel             # REDIS names one sentinel, or several, with REDIS_SENTINEL_NAME=<master name>
 
 # S3 storage (any S3-compatible store)
 S3_ENDPOINT=localhost

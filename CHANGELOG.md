@@ -9,6 +9,7 @@
 >   `npm run start:migrate-redis` (`bin/migrate-redis.js`) once, then start the new release. The
 >   standalone Docker image does this by itself when it starts. See
 >   [DEPLOYMENT.md](DEPLOYMENT.md#upgrading-from-011).
+> - **Node 26** is required. See Breaking Changes.
 > - **Redis 7.0 or later, or Valkey 7.2 or later** is required, for sharded pub/sub.
 > - **`redis.minMessageLifetime` of a server must be at least 20 seconds** (the default is 60). See
 >   Breaking Changes.
@@ -29,11 +30,13 @@
 - **An org name is a nonempty string.** `$docRef` refuses an empty `org`, and an empty name in a global `orgs` grant is rejected like any malformed permission. The keys of an org named `''` could not share a slot. A route never received one: a path with an empty `{org}` segment matches no route (`404`).
 - **`redis` (node-redis) 6.4.** Its defaults changed: the protocol is RESP3, and a command that waits for a connection that is down fails after 5 seconds instead of waiting.
 - **RESP3 is required.** yhub asks for RESP3 on every Redis connection, and `redis.clientOptions.RESP` no longer changes that. A Redis - or a proxy in front of it - that does not speak RESP3 refuses the handshake: yhub says so and exits, instead of trying to connect again. Redis 7.0 and Valkey 7.2, which yhub needs anyway, both speak it.
+- **A Redis that refuses the credentials ends the process.** When Redis asks for a password that `redis.url` does not have (`NOAUTH`), or refuses its user or password (`WRONGPASS`), yhub logs which of the two it is and exits with code 1. It used to try a wrong password a thousand times first. ([`src/redis/client.js`](src/redis/client.js))
+- **Node 26 is required** (`engines.node: ^26.0.0`). Node 22 and 24 are no longer supported or tested: CI, the Docker images and the standalone image run Node 26.
 
 ### New Features
 
-- **Redis Cluster.** `redis.mode: 'cluster'` (`REDIS_MODE=cluster`) connects to a cluster through `redis.url`. An org's keys live in one slot, so the orgs spread over the shards; the global indexes live in the slot of `{orgs}`. [DEPLOYMENT.md](DEPLOYMENT.md#redis-cluster) lists what to configure (`cluster-require-full-coverage no`, `CLUSTER MIGRATESLOTS` for moving slots) and what a failover costs. The test suite runs against a three-primary cluster with `npm run test:cluster`.
-- **Redis Sentinel.** `redis.mode: 'sentinel'` (`REDIS_MODE=sentinel`) connects to a primary that sentinels watch: `redis.url` names one sentinel and `redis.sentinelName` (`REDIS_SENTINEL_NAME`) the master. yhub follows a failover by itself. [DEPLOYMENT.md](DEPLOYMENT.md#redis-sentinel) says what a failover does to connected clients and what yhub does not see in this mode. The test suite runs against a primary, a replica and three sentinels with `npm run test:sentinel`.
+- **Redis Cluster.** `redis.mode: 'cluster'` (`REDIS_MODE=cluster`) connects to a cluster through `redis.url`: one node, or an array of nodes (separated by commas in `REDIS`) that yhub asks one after the other, so a process starts while some of them are unreachable. An org's keys live in one slot, so the orgs spread over the shards; the global indexes live in the slot of `{orgs}`. [DEPLOYMENT.md](DEPLOYMENT.md#redis-cluster) lists what to configure (`cluster-require-full-coverage no`, `CLUSTER MIGRATESLOTS` for moving slots) and what a failover costs. The test suite runs against a three-primary cluster with `npm run test:cluster`.
+- **Redis Sentinel.** `redis.mode: 'sentinel'` (`REDIS_MODE=sentinel`) connects to a primary that sentinels watch: `redis.url` names one sentinel, or an array of them (separated by commas in `REDIS`), and `redis.sentinelName` (`REDIS_SENTINEL_NAME`) the master. yhub follows a failover by itself. [DEPLOYMENT.md](DEPLOYMENT.md#redis-sentinel) says what a failover does to connected clients and what yhub does not see in this mode. The test suite runs against a primary, a replica and three sentinels with `npm run test:sentinel`.
 
 ## [0.11.0]
 

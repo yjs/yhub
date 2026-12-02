@@ -1,3 +1,4 @@
+import * as array from 'lib0/array'
 import * as promise from 'lib0/promise'
 import * as f from 'lib0/function'
 import * as strm from './stream.js'
@@ -466,7 +467,7 @@ export const createYHub = async conf => {
   // parsed here, before the redis client sees the url: node's ERR_INVALID_URL carries the
   // offending string - password included - in `err.input`, which pino copies onto the log record
   const postgres = describeUrl(conf.postgres)
-  const redis = describeUrl(conf.redis.url)
+  const redis = array.isArray(conf.redis.url) ? conf.redis.url.map(describeUrl) : describeUrl(conf.redis.url)
   // sanitize conf
   if (conf.server) {
     conf.server.maxDocSize ??= 500 * 1024 * 1024

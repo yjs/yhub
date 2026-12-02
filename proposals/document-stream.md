@@ -119,6 +119,15 @@ Decided in the release review (2026-12-02):
   trying, and its other shards work meanwhile. A process that is not connected yet still exits
   after 1,000 attempts, like the process of a single node (§9, §11.3).
 
+Decided after the release review (2026-12-02):
+- **`redis.url` may be a list** on a cluster and with sentinels: the nodes, or the sentinels,
+  that the client asks first, one after the other, so that a process starts while some of them
+  are unreachable. The user, the password, the database and TLS are those of the first url. A
+  single node takes one url (§6.4, §12).
+- **A Redis that refuses the credentials ends the process,** like one that refuses RESP3. yhub
+  says which of the two it is (§6.2).
+- **Node 26** is the one supported Node version: locally, in CI and in the images (§12).
+
 No question is open (§11.1). Four issues in node-redis limit the plan on a cluster and with
 sentinels (§11.3).
 
@@ -876,6 +885,13 @@ gone, and the two others remain: one protocol to keep tested, and a clear end at
 excludes no supported server, since every Redis and Valkey that has sharded pub/sub speaks
 RESP3.
 
+**Refused credentials end the process too (since 2026-12-02).** The handshake carries the
+credentials of the url. Redis answers `NOAUTH` when it asks for a password and the url has
+none, and `WRONGPASS` for a wrong user or password. The strategy logs which it is and exits:
+trying again cannot help. The text of `NOAUTH` names `HELLO`, and the first check took every
+error that does for a server without RESP3, so a missing password was reported as that. The
+check now reads the error's code. A wrong password was tried 1,000 times before.
+
 ### 6.3 On a cluster
 
 On a cluster the sharded subscriptions are the cluster client's (node-redis 6.x). It holds one
@@ -937,7 +953,10 @@ ping on its connections, and the rule that treats the server as a whole.
 
 With `redis.mode: 'sentinel'` there is one primary, and sentinels promote a replica when it
 fails. yhub uses node-redis's sentinel client (6.4.0). `redis.url` names one sentinel, and the
-client learns the master and the other sentinels from it. Every command goes to the master, and
+client learns the master and the other sentinels from it. A list of urls names several: the
+client asks them in the order given until one answers, so a process starts while the first one
+is down (since 2026-12-02). A cluster takes a list of its nodes the same way, and its client
+starts at a random one. Every command goes to the master, and
 the client follows a failover by itself (§8.9). Replicas are not read: yhub reads clocks that it
 just wrote.
 
@@ -2045,7 +2064,7 @@ All six steps of §10 are in the working tree, not released. The modules:
 |---|---|
 | `src/redis/keys.js` | The key layout of §2: every key and channel name, and the doc member |
 | `src/redis/clock.js` | Arithmetic on stream ids |
-| `src/redis/client.js` | The only module that knows `redis.mode`. It builds a `RedisInstance` for the mode: the client, its `primaries()` and the transport of its subscriptions. It asks for RESP3 and takes the url apart for a cluster and for sentinels |
+| `src/redis/client.js` | The only module that knows `redis.mode`. It builds a `RedisInstance` for the mode: the client, its `primaries()` and the transport of its subscriptions. It asks for RESP3 and takes the urls apart for a cluster and for sentinels: each names a node or a sentinel to ask first |
 | `src/redis/global.js` | Every call on the `{orgs}` slot: the flush with its listing (§5.3) and its learn stamps (§5.8), the pick, the score write, the unlisting, the cleanup's cursor and commit |
 | `src/redis/org-tasks.js` | Every call on one org's queue: the visit, the renewal, the discard, the scan for queues, and the Lua that enqueues a task |
 | `src/redis/awareness.js` | The awareness scripts and their encoding (§4.2 to §4.4) |
@@ -2101,17 +2120,18 @@ What the code decides beyond the sections above:
 - **`getTime(org)`** takes the org whose node it reads.
 
 Tests:
-- `npm test`: 236 tests on a single node, of which 2 are skipped because they need sentinels.
+- `npm test`: 243 tests on a single node, of which 4 are skipped: 3 need sentinels and 1 a
+  cluster.
   The whole suite last ran on 2026-12-02, on Valkey 9.1.2, with everything that was decided
   that day. On 2026-11-25, before step 6, it also passed on the floor of this plan: Valkey
   7.2.16 and Redis 7.0.15.
 - `npm run test:cluster`: the same suite against three primaries (§8.7), and a second entry in
-  the CI matrix. 231 tests pass, and 5 are skipped: 3 test what only a single node has, and 2
+  the CI matrix. 237 tests pass, and 6 are skipped: 3 test what only a single node has, and 3
   need sentinels. It last ran on 2026-12-02 too.
 - `npm run test:sentinel`: the same suite against a primary, a replica and three sentinels
-  (§8.9), and a third entry in the CI matrix. 233 tests pass, and the 3 for a single node are
-  skipped. It last ran on 2026-12-02. The CI workflow itself has not run with any of its three
-  entries: nothing of this is pushed.
+  (§8.9), and a third entry in the CI matrix. 239 tests pass, and 4 are skipped: the 3 for a
+  single node and the one for a cluster. It last ran on 2026-12-02. The CI workflow itself has
+  not run with any of its three entries: nothing of this is pushed.
 - **The suite's lifetime and ping.** It keeps `minMessageLifetime` at 3 s, and its hubs set
   `stream.pingInterval` to 750 ms, which the stream reads when it opens its first subscription.
   Production code has no such setting. A lifetime of 20 s was tried first: every test waits
@@ -2142,16 +2162,19 @@ Tests:
   reaches, a join at, above and below the known clocks, a join below a trimmed auth check and
   below lost content, a join during a pull and after a late pull closed the document, and a pull
   that never returns while another document goes on.
-- `tests/cluster.tests.js` spreads 12 orgs over every primary.
+- `tests/cluster.tests.js` spreads 12 orgs over every primary, and starts a hub with a list of
+  urls of which the first two name nothing that answers.
 - `tests/sentinel.tests.js` has the sentinels promote the replica twice: under two clients on two
-  servers, and before a cleanup pass. Both skip in the other modes.
+  servers, and before a cleanup pass. It also starts a hub with a list of urls of which the first
+  names no sentinel. All three skip in the other modes.
 - **The nodes of the test cluster and of the sentinel setup ask for a password,** and the
   sentinels for another one. The suite gives the nodes' password in the url. Before 2026-12-02 a
   cluster got the url's user, password and TLS only on the connection that discovers the nodes:
   node-redis uses a root node's options for nothing else. A client built the old way now fails
   against the test cluster ("All the root nodes are unavailable").
-- `tests/shutdown.tests.js` starts `bin/yhub.js` against a fake server that knows no `HELLO`: the
-  process exits with 1 (§6.2).
+- `tests/shutdown.tests.js` starts `bin/yhub.js` against a fake server that knows no `HELLO`, and
+  against one that answers it with `NOAUTH` and with `WRONGPASS`: the process names the cause
+  and exits with 1 (§6.2).
 - `tests/stream.tests.js` drives the transport of §6.3 and §6.4 with a fake client: a sign starts
   one silence at the last answered round, and the first answered round after it ends it.
 - `benchmarks/`: the suite ran on 2026-12-01 against 0.11.0 and against the working tree, on a
@@ -2162,6 +2185,12 @@ Tests:
   and machine: 40 benchmarks in 47 minutes, none failed, and none left a key, a row or an object
   behind. That run is older than the join rule of 2026-12-02 (§6), so its joins still include
   the pull that every joiner started.
+- **Y3.5 sends small messages since 2026-12-02.** An agent's flush of 10,000 cells goes out as
+  500 messages of at most 1 KB instead of one update of 413 KB, as in §8.8. The burst behaves
+  the same: with 100 agents each agent received it in two frames, the server peaked at 3.4 and
+  4.6 GB, and the event loop stalled for 1.5 and 1.7 s (two runs). With 1,000 cells per flush,
+  4 MB in all, the peak was 275 MB and the stall 126 ms (one run). `RESULTS.md` still has the
+  earlier form.
 - A leak probe (not in the tree) ran eight cycles on one server and one worker: 1,000 clients on
   505 new documents of a new org, with updates and presence, then compaction and trim. The heap
   of the server and of the worker after a forced GC stayed between 26.8 and 29.7 MB, without a

@@ -5,6 +5,7 @@
  */
 
 import * as redis from 'redis'
+import * as array from 'lib0/array'
 import * as error from 'lib0/error'
 import * as math from 'lib0/math'
 import * as promise from 'lib0/promise'
@@ -15,11 +16,24 @@ import { createManagedPubSub } from './pubsub-managed.js'
 const log = logger.child({ module: 'redis' })
 
 /**
+ * The urls of `redis.url`. A cluster and sentinels take several: the nodes, or the sentinels, to
+ * ask first. The user, the password, the database and TLS are those of the first url.
+ *
+ * @param {import('../types.js').YHubConfig} config
+ * @return {Array<string>}
+ */
+export const redisUrls = config => array.isArray(config.redis.url) ? config.redis.url : [config.redis.url]
+
+/**
  * The options of every connection yhub opens: the user's `redis.clientOptions`, the url, RESP3,
  * and the socket defaults (connect timeout, reconnects) under the user's `redis.socket`.
  *
- * yhub requires RESP3. A server or a proxy that does not speak it answers the handshake's
- * `HELLO 3` with an error, which node-redis hands to the reconnect strategy: yhub exits.
+ * The handshake is `HELLO 3` with the credentials of the url. A server that refuses it hands
+ * its error to the reconnect strategy, and yhub exits, because trying again cannot help:
+ * - `NOAUTH`, `WRONGPASS`: redis asks for a password that the url does not have, or refuses the
+ *   one it has.
+ * - `NOPROTO`, or `HELLO` is unknown: the server, or a proxy in front of it, does not speak
+ *   RESP3, which yhub requires.
  *
  * yhub also exits when a node did not answer 1,000 attempts in a row, for its supervisor to start
  * it again - unless `keepTrying` says that the process is of use without that node.
@@ -32,7 +46,7 @@ export const clientOptions = (config, keepTrying = () => false) => {
   const options = config.redis.clientOptions ?? {}
   return /** @type {redis.RedisClientOptions} */ ({
     ...options,
-    url: config.redis.url,
+    url: redisUrls(config)[0],
     RESP: 3,
     socket: {
       connectTimeout: 20000,
@@ -41,9 +55,15 @@ export const clientOptions = (config, keepTrying = () => false) => {
        * @param {Error} cause
        */
       reconnectStrategy: (retries, cause) => {
-        if (cause instanceof redis.ErrorReply && /hello|noproto/i.test(cause.message)) {
-          log.fatal({ err: cause }, 'redis does not speak RESP3, which yhub requires, closing yhub')
-          process.exit(1)
+        if (cause instanceof redis.ErrorReply) {
+          if (/^(NOAUTH|WRONGPASS)\b/.test(cause.message)) {
+            log.fatal({ err: cause }, cause.message.startsWith('NOAUTH') ? 'redis asks for a password and redis.url has none, closing yhub' : 'redis refused the user or the password of redis.url, closing yhub')
+            process.exit(1)
+          }
+          if (/^NOPROTO\b|unknown command\W+hello/i.test(cause.message)) {
+            log.fatal({ err: cause }, 'redis does not speak RESP3, which yhub requires, closing yhub')
+            process.exit(1)
+          }
         }
         if (retries > 1000 && !keepTrying()) {
           log.fatal('Unable to connect to redis, max attempts reached, closing yhub')
@@ -71,6 +91,15 @@ const splitOptions = options => {
   const { host, port, ...socketOptions } = socket
   return { address: /** @type {{ host: string, port?: number }} */ ({ host, port }), options: { ...rest, socket: socketOptions } }
 }
+
+/**
+ * The address that each url of `redis.url` names: where a cluster client or a sentinel client
+ * asks first, one after the other until one answers.
+ *
+ * @param {import('../types.js').YHubConfig} config
+ * @param {redis.RedisClientOptions} options
+ */
+const seedAddresses = (config, options) => redisUrls(config).map(url => splitOptions({ ...options, url }).address)
 
 /**
  * The redis of one mode: the client, where its primaries are, and how its subscriptions are
@@ -163,7 +192,8 @@ class StandaloneInstance extends RedisInstance {
 }
 
 /**
- * A cluster. `redis.url` names one of its nodes, from which the client discovers the others.
+ * A cluster. `redis.url` names one or more of its nodes. The client discovers the others from
+ * the first of them that answers.
  *
  * The subscriptions are the cluster client's (proposals/document-stream.md §6.3): it holds one
  * pub/sub connection per primary, and a round pings each of them. The transport leans on the
@@ -201,8 +231,9 @@ class ClusterInstance extends RedisInstance {
 }
 
 /**
- * A master that sentinels watch. `redis.url` names one sentinel, from which the client learns
- * the master and the other sentinels. Every command goes to the master, unless
+ * A master that sentinels watch. `redis.url` names one or more sentinels. The client learns the
+ * master and the other sentinels from the first of them that answers. Every command goes to the
+ * master, unless
  * `sentinelOptions.replicaPoolSize` is set: yhub does not fully support that and warns about it
  * (`createRedis`).
  *
@@ -257,11 +288,11 @@ export const createRedis = (config, scripts) => {
    */
   let instance
   if (config.redis.mode === 'cluster') {
-    const { address, options: defaults } = splitOptions(options)
-    // the root node is used for the discovery only: what every connection needs is in `defaults`
-    instance = new ClusterInstance(asSingle(redis.createCluster({ rootNodes: [{ socket: address }], defaults, RESP: 3, scripts: allScripts })))
+    const { options: defaults } = splitOptions(options)
+    // the root nodes are used for the discovery only: what every connection needs is in `defaults`
+    instance = new ClusterInstance(asSingle(redis.createCluster({ rootNodes: seedAddresses(config, options).map(socket => ({ socket })), defaults, RESP: 3, scripts: allScripts })))
   } else if (config.redis.mode === 'sentinel') {
-    const { address, options: nodeClientOptions } = splitOptions(options)
+    const { options: nodeClientOptions } = splitOptions(options)
     const sentinelOptions = config.redis.sentinelOptions ?? {}
     // node-redis then sends plain reads to the replicas, which can be behind what the master
     // just announced (proposals/document-stream.md §6.4)
@@ -269,7 +300,7 @@ export const createRedis = (config, scripts) => {
     instance = new SentinelInstance(asSingle(redis.createSentinel({
       ...sentinelOptions,
       name: config.redis.sentinelName,
-      sentinelRootNodes: [{ host: address.host, port: address.port ?? 26379 }, ...(sentinelOptions.sentinelRootNodes ?? [])],
+      sentinelRootNodes: [...seedAddresses(config, options).map(({ host, port }) => ({ host, port: port ?? 26379 })), ...(sentinelOptions.sentinelRootNodes ?? [])],
       nodeClientOptions,
       // The sentinels are reached like the nodes (TLS, timeouts), but without the nodes'
       // credentials. The client hears of a new master from one sentinel. The ping and the socket

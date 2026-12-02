@@ -69,9 +69,10 @@ discard updates that the worker has not yet persisted.
 ### Redis Cluster
 
 Set `redis.mode: 'cluster'` (`REDIS_MODE=cluster` for the bin scripts). `REDIS` then names one node
-of the cluster, and y/hub discovers the others. The user, the password and `rediss:` of the url
-apply to every node. Servers and workers must all be configured the
-same way.
+of the cluster, and y/hub discovers the others. To start while that node is unreachable, name
+several: an array of urls in `redis.url`, separated by commas in `REDIS`. y/hub asks them one
+after the other until one answers. The user, the password and `rediss:` of the first url apply
+to every node. Servers and workers must all be configured the same way.
 
 Every key that belongs to an org carries the hash tag `{<org>}`, so all of an org's documents live
 in one slot, and with it on one shard. The orgs spread over the shards. The global indexes - which
@@ -132,9 +133,10 @@ What the url means:
 
 * **Host and port: one sentinel** (port 26379 if none is given). It must answer when a process
   starts; from then on y/hub knows every sentinel. To start while that sentinel is down, name
-  more of them in `redis.sentinelOptions.sentinelRootNodes`, or use a name that resolves to all
-  of them, such as a Kubernetes Service.
-* **User, password and database: those of the Redis nodes,** as in the other modes.
+  several: an array of urls in `redis.url`, separated by commas in `REDIS`, which y/hub asks in
+  the order given. A name that resolves to all of them, such as a Kubernetes Service, works too.
+* **User, password and database: those of the Redis nodes,** as in the other modes. With several
+  urls they are those of the first.
 * **`rediss:`** turns on TLS for the sentinels and the nodes alike.
 
 `redis.sentinelOptions` is passed to the Redis client's `createSentinel`:
@@ -356,9 +358,9 @@ app.get('/auth/token', async (req, res) => {
 # Redis
 REDIS=redis://localhost:6379
 REDIS_PREFIX=yhub
-# REDIS names one node of a Redis Cluster
+# REDIS names one node of a Redis Cluster, or several, separated by commas
 # REDIS_MODE=cluster
-# REDIS names one sentinel
+# REDIS names one sentinel, or several, separated by commas
 # REDIS_MODE=sentinel
 # REDIS_SENTINEL_NAME=mymaster
 # REDIS_SENTINEL_PASSWORD=...

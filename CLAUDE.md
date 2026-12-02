@@ -83,7 +83,7 @@ Environment variables needed for tests: `REDIS`, `POSTGRES`, `S3_ENDPOINT`, `S3_
 - **Stream** (`src/stream.js`) — The public `yhub.stream`, and the document stream itself: one redis stream per document for what must be replayable (updates, prunes, tombstones, auth checks). It composes the modules in `src/redis/`.
 - **Redis layer** (`src/redis/`) — Design in `proposals/document-stream.md`. Nothing outside `src/redis/` and `src/stream.js` knows a key name or a line of Lua; each module owns the Lua for its keys and exports it as `scripts`, which `stream.js` registers. Internal functions take the `Stream` and are marked `@internal`.
   - `keys.js` — the key layout. Every key of an org carries the hash tag `{<org>}`, the org indexes carry `{orgs}`, so yhub runs on a Redis Cluster.
-  - `client.js` — the only module that knows `redis.mode`: it builds a `RedisInstance` for a single node, a cluster or a master behind sentinels - the client, its `primaries()`, and the transport of its subscriptions. It asks for RESP3 on every connection, and yhub exits if redis refuses it.
+  - `client.js` — the only module that knows `redis.mode`: it builds a `RedisInstance` for a single node, a cluster or a master behind sentinels - the client, its `primaries()`, and the transport of its subscriptions. On a cluster and with sentinels `redis.url` may be a list of urls to ask first. It asks for RESP3 on every connection, and yhub exits if redis refuses it or the credentials of the url.
   - `global.js` — every call on the `{orgs}` slot: the updated-orgs index and `next_task_id`, which lists the orgs that have tasks.
   - `org-tasks.js` — every call on one org's task queue `task:{<org>}`.
   - `awareness.js` — presence: a hash + zset per document that hold the current state, stamped with the writer's `userid`.
@@ -106,7 +106,7 @@ Environment variables needed for tests: `REDIS`, `POSTGRES`, `S3_ENDPOINT`, `S3_
 - **Minimalistic and correctness-focused.** Keep code short, direct, and free of unnecessary abstractions. Don't add defensive code, extra error handling, or validation beyond what is needed. Prefer simple, correct implementations over clever or verbose ones.
 - Pure JavaScript with JSDoc type annotations (no .ts files). TypeScript is used only for declaration generation (`emitDeclarationOnly`).
 - Linted with [standard](https://standardjs.com/) (no semicolons, 2-space indent).
-- ESM (`"type": "module"`) throughout. Node 22, 24, or 26 required (uws ships binaries for exactly these).
+- ESM (`"type": "module"`) throughout. Node 26 required (`engines.node: ^26.0.0`), locally, in CI and in the Docker images. uws 20.69.0 has no binary for a later Node.
 - Heavy use of `lib0` utilities (encoding, decoding, logging, promises, schemas).
 - Schemas defined with `lib0/schema` (`s.$object`, `s.$union`, `s.$literal`, etc.) for runtime validation.
 

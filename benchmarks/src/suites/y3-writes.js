@@ -200,11 +200,12 @@ export default {
     },
     {
       id: 'Y3.5',
-      name: 'M agents flushing a batch simultaneously to one document',
+      name: 'M agents flushing a batch simultaneously to one document, as messages of at most 1 KB',
       /** @param {{ report: import('../report.js').Reporter }} ctx */
       run: async ({ report }) => {
         const cluster = await getCluster()
         const cells = config.scale.batchCells[config.scale.batchCells.length - 1]
+        const perMessage = config.scale.flushMessageCells
         // see `scale.flushStormMax`: every agent receives every flush, so the bytes
         // that go out grow with the square of the agents
         for (const m of new Set(config.scale.writers.map(m => Math.min(m, config.scale.flushStormMax)))) {
@@ -212,10 +213,13 @@ export default {
           const agents = await connectClients({ count: m, target: () => ({ port: cluster.ports[0], docid }) })
           const human = await new RawClient({ port: cluster.ports[0], docid }).connect()
           const humanObserver = await new RawClient({ port: cluster.ports[0], docid }).connect()
-          const batches = agents.map((_, i) => updateFrame(makeBatchUpdate(cells, 700000 + i)))
+          // a flush is sent as messages of at most 1 KB (`scale.flushMessageCells`)
+          const flushes = agents.map((_, i) => makeCellUpdates(Math.ceil(cells / perMessage), { seed: 700000 + i, cellsPerUpdate: perMessage }).map(updateFrame))
+          const messages = flushes.flat()
           await cluster.mark()
           const started = performance.now()
-          agents.forEach((a, i) => a.send(batches[i]))
+          // all agents at once: their first messages, then their second ones, and so on
+          for (let j = 0; j < flushes[0].length; j++) agents.forEach((a, i) => a.send(flushes[i][j]))
           // a human editing the same document while the agents flush
           const prop = await measurePropagation({ writer: human, observers: [humanObserver], count: 20 })
           await promise.wait(2000)
@@ -223,10 +227,13 @@ export default {
           const metrics = await cluster.collect()
           report.row({
             M: m,
-            'cells per flush': cells,
-            'flush (KB)': batches[0].byteLength / KB,
-            'total in (MB)': (batches.reduce((a, b) => a + b.byteLength, 0)) / MB,
+            'cells per flush': flushes[0].length * perMessage,
+            'messages per flush': flushes[0].length,
+            'largest message (bytes)': messages.reduce((a, b) => Math.max(a, b.byteLength), 0),
+            'flush (KB)': flushes[0].reduce((a, b) => a + b.byteLength, 0) / KB,
+            'total in (MB)': messages.reduce((a, b) => a + b.byteLength, 0) / MB,
             'total out (MB)': agents.reduce((a, c) => a + c.bytesReceived, 0) / MB,
+            'frames per agent': agents.reduce((a, c) => a + c.updatesReceived, 0) / m,
             'time (ms)': elapsed,
             'serverCpu (ms)': metrics.server.cpuMs,
             'serverMem peak (MB)': metrics.server.rssPeakMB,
@@ -240,7 +247,7 @@ export default {
           closeClients(agents)
           await cluster.purge()
         }
-        report.note('Capped at `scale.flushStormMax` = ' + config.scale.flushStormMax + ' agents, separately from the `writers` sweep: a server delivers what was written within a short interval as one batch, so every one of the M sockets is handed one frame of M flushes. `serverMem peak` is where that shows.\n\nBursty concentrated writes — the realistic worst case for an agent workload. `total out` against `total in` is the broadcast amplification. The propagation figures are a *separate* client making single small edits while the agents flush, i.e. what a human editing the same document feels; `loopDelay max` is the stall on the single relay thread that causes it.')
+        report.note('An agent sends its flush as messages of at most 1 KB (`scale.flushMessageCells` = ' + perMessage + ' cells each), all agents at once. Capped at `scale.flushStormMax` = ' + config.scale.flushStormMax + ' agents, separately from the `writers` sweep: a server delivers what was written within a short interval as one batch, so every one of the M sockets is handed the M flushes in a few large frames. `frames per agent` counts them, together with the 20 single edits of the human, and `serverMem peak` is where their size shows.\n\nBursty concentrated writes — the realistic worst case for an agent workload. `total out` against `total in` is the broadcast amplification. The propagation figures are a *separate* client making single small edits while the agents flush, i.e. what a human editing the same document feels; `loopDelay max` is the stall on the single relay thread that causes it.')
       }
     }
   ]

@@ -56,6 +56,21 @@ export const testOrgsCoverEveryPrimary = async _tc => {
 }
 
 /**
+ * `redis.url` may list several nodes of the cluster. The client asks them one after the other, so
+ * a hub starts although some of them do not answer - here two addresses that nothing listens on.
+ * The credentials are those of the first url.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testSeedUrls = async _tc => {
+  t.skip(utils.mode !== 'cluster')
+  const hub = await utils.createTestHub({ redis: object.assign({}, yhub.conf.redis, { url: [utils.redisUrlWithPort(1), utils.redisUrlWithPort(2), utils.redisUrl] }) })
+  t.assert((await hub.stream.instance.primaries()).length === (await yhub.stream.instance.primaries()).length)
+  t.assert(await hub.stream.getTime(orgs[0]) > 0)
+  await hub.destroy()
+}
+
+/**
  * A document per org, each on its shard: a write on one server reaches a client of another one,
  * presence included, a worker finds every org through the global index and compacts its document,
  * the orgs are unlisted again, and the updated listing knows every org.

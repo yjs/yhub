@@ -152,8 +152,9 @@ If you read nothing else:
   unit of a document update (Y4.1 against Y4.2).
 - **A burst arrives as one batch.** What is written into a document within a
   short interval is read by one request, merged once and sent as one frame to
-  each subscriber. Many large flushes at once therefore put `subscribers ×
-  burst` bytes into the server's send buffers (Y3.5).
+  each subscriber. A large burst therefore puts `subscribers × burst` bytes
+  into the server's send buffers, whether it arrives as a few large updates or
+  as many small ones (Y3.5).
 - **Compaction** is performed by a worker process and should be performed at regular intervals (default: every minute). As stated above, compaction is one of the most expensive operations in yhub.
 
 ---
@@ -465,11 +466,13 @@ edits.
 - **Y3.4] M clients writing to the *same* document at rate u** (`serverCpu`,
   `loopDelay`, `propagationTime` p99) — the same write load concentrated. The
   gap against Y3.3 *is* the per-subscriber delivery cost.
-- **Y3.5] Y3.2 with M agents flushing simultaneously to one document**
-  (`loopDelay`, `propagationTime` p99, `serverMem` peak, `dropped`) — bursty
-  concentrated writes, the realistic worst case for this workload. A server
-  delivers what was written within a short interval as one batch, so each of
-  the M sockets is handed one frame of M flushes: M is capped by
+- **Y3.5] M agents flushing the largest batch of Y3.2 simultaneously to one
+  document, as messages of at most 1 KB** (`loopDelay`, `propagationTime` p99,
+  `serverMem` peak, `frames per agent`, `dropped`) — bursty concentrated
+  writes, the realistic worst case for this workload. An agent sends its flush
+  as messages of `scale.flushMessageCells` cells. A server delivers what was
+  written within a short interval as one batch, so each of the M sockets is
+  handed the M flushes in a few large frames: M is capped by
   `scale.flushStormMax`.
 
 ## Y4: What does an observer cost?

@@ -43,6 +43,21 @@ const failover = async hubs => {
 }
 
 /**
+ * `redis.url` may list several sentinels. The client asks them in the order given, so a hub
+ * starts although the first one does not answer - here an address that nothing listens on. The
+ * credentials of the redis nodes are those of the first url.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testSeedUrls = async _tc => {
+  t.skip(utils.mode !== 'sentinel')
+  const hub = await utils.createTestHub({ redis: object.assign({}, yhub.conf.redis, { url: [utils.redisUrlWithPort(1), utils.redisUrl] }) })
+  t.assert(masterOf(hub) === masterOf(yhub))
+  t.assert(await hub.stream.getTime('seed-urls') > 0)
+  await hub.destroy()
+}
+
+/**
  * A failover under two clients on two servers: what was written before it is still there, and a
  * write after it crosses the servers through the new master.
  *

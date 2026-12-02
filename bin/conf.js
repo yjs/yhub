@@ -41,6 +41,8 @@ const bucket = env.getConf('s3-yhub-bucket')
 // what REDIS names: the node ('standalone', the default), one node of a cluster ('cluster'), or
 // one sentinel ('sentinel')
 const redisMode = env.getConf('redis-mode') ?? undefined
+// a cluster and sentinels take several urls, separated by commas: yhub asks them one after the other
+const redisUrl = env.ensureConf('redis')
 const sentinelPassword = env.getConf('redis-sentinel-password')
 const corsOrigin = env.getConf('cors-origin') || null
 
@@ -49,7 +51,7 @@ const corsOrigin = env.getConf('cors-origin') || null
  */
 export const conf = {
   redis: /** @type {import('../src/types.js').YHubConfig['redis']} */ ({
-    url: env.ensureConf('redis'),
+    url: redisMode === 'cluster' || redisMode === 'sentinel' ? redisUrl.split(',').map(url => url.trim()) : redisUrl,
     mode: redisMode,
     ...(redisMode !== 'sentinel'
       ? {}

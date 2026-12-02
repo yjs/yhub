@@ -43,6 +43,17 @@ export const mode = env.getConf('test-cluster') === 'true' ? 'cluster' : (env.ge
 export const redisUrl = mode === 'cluster' ? env.ensureConf('redis-cluster-url') : (mode === 'sentinel' ? env.ensureConf('redis-sentinel-url') : env.ensureConf('redis'))
 
 /**
+ * `redisUrl` with another port: the same credentials, at an address of the same host.
+ *
+ * @param {number} port
+ */
+export const redisUrlWithPort = port => {
+  const url = new URL(redisUrl)
+  url.port = port.toString()
+  return url.toString()
+}
+
+/**
  * The name of the master in the configuration of the suite's sentinels (see compose.yaml), and
  * the password they ask for - the one in `redisUrl` is that of the redis nodes.
  */

@@ -271,7 +271,7 @@ S3_YHUB_BUCKET=yhub
 ### Dockerfile
 
 ```dockerfile
-FROM node:20-alpine
+FROM node:26-slim
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci --only=production

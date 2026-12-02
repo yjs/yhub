@@ -14,7 +14,8 @@ const baseConf = {
 
 /**
  * The redis config has one shape per mode: a single node (the default), a cluster, and a master
- * that sentinels watch - which needs the master's name.
+ * that sentinels watch - which needs the master's name. A cluster and sentinels take one url or
+ * a list of them, a single node takes one.
  *
  * @param {t.TestCase} _tc
  */
@@ -27,6 +28,10 @@ export const testRedisModes = _tc => {
   types.$config.expect({ ...conf, redis: { ...conf.redis, mode: 'sentinel', sentinelName: 'mymaster', sentinelOptions: { sentinelRootNodes: [{ host: 's2', port: 26379 }], sentinelClientOptions: { password: 'secret' } } } })
   t.fails(() => types.$config.expect(/** @type {any} */ ({ ...conf, redis: { ...conf.redis, mode: 'sentinel' } })))
   t.fails(() => types.$config.expect(/** @type {any} */ ({ ...conf, redis: { ...conf.redis, mode: 'replicated' } })))
+  types.$config.expect({ ...conf, redis: { ...conf.redis, mode: 'cluster', url: ['redis://node-1:6379', 'redis://node-2:6379'] } })
+  types.$config.expect({ ...conf, redis: { ...conf.redis, mode: 'sentinel', sentinelName: 'mymaster', url: ['redis://sentinel-1:26379', 'redis://sentinel-2:26379'] } })
+  t.fails(() => types.$config.expect(/** @type {any} */ ({ ...conf, redis: { ...conf.redis, url: ['redis://node-1:6379'] } })))
+  t.fails(() => types.$config.expect(/** @type {any} */ ({ ...conf, redis: { ...conf.redis, mode: 'cluster', url: [] } })))
 }
 
 /**

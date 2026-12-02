@@ -4,7 +4,7 @@ import * as encoding from 'lib0/encoding'
 import * as decoding from 'lib0/decoding'
 import * as promise from 'lib0/promise'
 import * as protocol from '../../src/protocol.js'
-import config from './config.js'
+import * as cluster from './cluster.js'
 import { makeNonceUpdate } from './fixtures.js'
 
 /**
@@ -33,11 +33,11 @@ export class RawClient {
    * @param {object} opts
    * @param {number} opts.port
    * @param {string} opts.docid
-   * @param {string} [opts.org]
+   * @param {string} [opts.org] the running benchmark's org by default
    * @param {string} [opts.branch]
    * @param {boolean} [opts.gc]
    */
-  constructor ({ port, docid, org = config.hub.org, branch = 'main', gc = true }) {
+  constructor ({ port, docid, org = cluster.org, branch = 'main', gc = true }) {
     this.url = `ws://localhost:${port}/api/ws/v1/${encodeURIComponent(org)}/${encodeURIComponent(docid)}?branch=${branch}&gc=${gc}`
     this.docid = docid
     /** @type {WebSocket|null} */
@@ -154,8 +154,8 @@ export const updateFrame = update => protocol.encodeSyncUpdate(update)
 /**
  * Encode one presence update by hand. Building an `Awareness` instance per
  * synthetic client would cost a throwaway `Y.Doc` each; the wire format is just
- * `(changeCount, clientId, clock, JSON)` — see `encodeAwarenessUserDisconnected`
- * in `src/protocol.js`.
+ * `(changeCount, clientId, clock, JSON)` — see `encodeAwarenessUpdate` in
+ * `src/redis/awareness.js`.
  *
  * @param {number} clientId
  * @param {number} clock

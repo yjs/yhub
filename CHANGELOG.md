@@ -1,5 +1,40 @@
 # Changelog
 
+## [Unreleased]
+
+> **Upgrading:**
+>
+> - **Stop the world, then migrate redis.** The redis keys changed and the two layouts do not work
+>   together, so this release cannot be rolled out next to 0.11. Stop every server and worker, run
+>   `npm run start:migrate-redis` (`bin/migrate-redis.js`) once, then start the new release. The
+>   standalone Docker image does this by itself when it starts. See
+>   [DEPLOYMENT.md](DEPLOYMENT.md#upgrading-from-011).
+> - **Redis 7.0 or later, or Valkey 7.2 or later** is required, for sharded pub/sub.
+> - **`redis.minMessageLifetime` of a server must be at least 20 seconds** (the default is 60). See
+>   Breaking Changes.
+> - **Consumers of `GET /updated/v1`** receive `next` as a string. A cursor they stored still works
+>   as `since`. See Breaking Changes.
+> - No database migration. `npm run start:init` no longer touches redis.
+
+### Breaking Changes
+
+- **The redis layer was rebuilt: awareness left the document stream, servers stop polling, and compaction tasks live in one queue per org.** Design and measurements are in [proposals/document-stream.md](proposals/document-stream.md).
+  - **Keys:** every key of an org carries the redis cluster hash tag `{<org>}`, and `room` became `doc`: `{prefix}:doc:{<org>}:{docid}:{branch}`, `{prefix}:quarantine:{<org>}:...`, `{prefix}:task:{<org>}`, `{prefix}:compaction_disabled:{<org>}`. The global `{prefix}:worker` queue is gone. `bin/migrate-redis.js` renames what exists. ([`src/redis/keys.js`](src/redis/keys.js))
+  - **Awareness** is stored as its current state (a hash and a zset per document, expiring 30 s after the last change) instead of as stream messages. `yhub.stream.addMessage` no longer accepts `awareness:v1`. Every state is stamped with the `userid` of the connection, `PATCH` request or agent that wrote it (`null` for an anonymous one): `userid` is a reserved top-level property and overwrites a client's own value. A state that is not a JSON object is replaced by `{ userid }`. A connecting client is sent the clients that are present, and no longer the ones that left. A document that only ever receives presence creates no stream and no compaction task. ([API docs](API.md#websocket), [`src/redis/awareness.js`](src/redis/awareness.js))
+  - **Fan-out:** every write publishes the clock it wrote on the document's sharded pub/sub channel, and a server pulls what is announced, instead of polling every open stream five times a second. A server that fell behind — it was promised entries that are gone, or its pub/sub connection was down for longer than `redis.minMessageLifetime` — closes the document's sockets with `1013`, and the clients sync again. A server pings its pub/sub connection every 5 seconds and measures such a gap between pings, so a reconnect alone counts as a gap of up to 10 seconds: **a server needs a `redis.minMessageLifetime` of at least 20 seconds**, or every reconnect closes its sockets. ([`src/redis/subscriptions.js`](src/redis/subscriptions.js))
+  - **Workers** pick the org whose oldest task waited longest, from `{prefix}:next_task_id:{orgs}`, and claim tasks from that org's queue. A worker that has no free slot goes on as soon as a task finishes. A task of a worker that died is claimed within twice `redis.taskDebounce` (it was `taskDebounce` plus a second). After a crash between a write and the listing of its org, a background cleanup lists the org; until then its updates stay in redis, readable but not compacted. ([`src/worker.js`](src/worker.js))
+  - **A hard-deleted document's stream** is trimmed like every other one, once its deletion notice is older than `redis.minMessageLifetime`, so that every server reads the notice. It used to be dropped by the first compaction pass. Nothing is persisted for it, as before.
+  - **JS api:** `yhub.stream.getTime(org)` takes the org whose clock it reads. `yhub.stream.getMessages` reads each document with a call of its own and no longer takes the `redisClient` / `blocking` options or stream names; its entries have no `streamName`. Gone from `yhub.stream`: `workerStreamName`, `workerGroupName`, `compactionDisabledSetName`, `redisSubscriptions`, `subs`, `subUpdates`, `claimTasks`, `renewTasks`. `getPendingTasksSize`, `getActiveStreams` and `getDisabledCompactionDocRefs` now scan the keyspace. `getDoc` returns `awarenessClock` next to `awareness`. Code that wrapped `yhub.stream.addMessage` to observe writes still sees every stream write, but no presence.
+- **`GET /updated/v1`: the cursor is `<ms>-<seq>`, and `limit` is exact.** Every org now has a learn clock of its own, where the orgs of one report shared a millisecond. So a page holds at most `limit` orgs (it used to run past `limit` to the end of a millisecond), and `next` is a string like `1764547200000-12` instead of a number. `since` takes that string, and still takes a plain number of ms, which is read as `<ms>-0` — a cursor stored before the upgrade goes on where it was. `yhub.stream.getUpdatedOrgs` takes and returns the same strings. `bin/migrate-redis.js` rewrites the stamps of `{prefix}:org_updated:{orgs}`. `GET /updated/v1/{org}` is unchanged. ([API docs](API.md#updated-orgs), [`src/redis/global.js`](src/redis/global.js))
+- **An org name is a nonempty string.** `$docRef` refuses an empty `org`, and an empty name in a global `orgs` grant is rejected like any malformed permission. The keys of an org named `''` could not share a slot. A route never received one: a path with an empty `{org}` segment matches no route (`404`).
+- **`redis` (node-redis) 6.4.** Its defaults changed: the protocol is RESP3, and a command that waits for a connection that is down fails after 5 seconds instead of waiting.
+- **RESP3 is required.** yhub asks for RESP3 on every Redis connection, and `redis.clientOptions.RESP` no longer changes that. A Redis - or a proxy in front of it - that does not speak RESP3 refuses the handshake: yhub says so and exits, instead of trying to connect again. Redis 7.0 and Valkey 7.2, which yhub needs anyway, both speak it.
+
+### New Features
+
+- **Redis Cluster.** `redis.mode: 'cluster'` (`REDIS_MODE=cluster`) connects to a cluster through `redis.url`. An org's keys live in one slot, so the orgs spread over the shards; the global indexes live in the slot of `{orgs}`. [DEPLOYMENT.md](DEPLOYMENT.md#redis-cluster) lists what to configure (`cluster-require-full-coverage no`, `CLUSTER MIGRATESLOTS` for moving slots) and what a failover costs. The test suite runs against a three-primary cluster with `npm run test:cluster`.
+- **Redis Sentinel.** `redis.mode: 'sentinel'` (`REDIS_MODE=sentinel`) connects to a primary that sentinels watch: `redis.url` names one sentinel and `redis.sentinelName` (`REDIS_SENTINEL_NAME`) the master. yhub follows a failover by itself. [DEPLOYMENT.md](DEPLOYMENT.md#redis-sentinel) says what a failover does to connected clients and what yhub does not see in this mode. The test suite runs against a primary, a replica and three sentinels with `npm run test:sentinel`.
+
 ## [0.11.0]
 
 > **Upgrading:**

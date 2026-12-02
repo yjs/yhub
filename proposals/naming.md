@@ -2,7 +2,7 @@
 
 - Status: implemented
 - Created: 2026-08-24
-- Last updated: 2026-11-13
+- Last updated: 2026-11-25
 
 Decided for the tier names (org / **document** / branch; "room" retired; permission
 ordering **global → org → branch → doc**); the subdocuments concept (§5) remains a sketch. Names
@@ -19,9 +19,10 @@ Two terms were broken, and one ordering:
   on a branch*, so "room" disappears: the triple is a **`DocRef`** (`{org, docid, branch}` —
   `docid` and `branch` stay the field names, the ref is the full address), and everything
   room-named follows (`$room` → `$docRef`, `reqToRoom` → `reqToDocRef`, log fields). The stream
-  keys `{prefix}:room:…` → `{prefix}:doc:…` are the one **deferred** piece: respelling live redis
-  keys orphans in-flight entries on a rolling deploy, so the data-plane rename ships separately
-  with a migration story (see §6).
+  keys `{prefix}:room:…` → `{prefix}:doc:…` were deferred here: respelling live redis keys orphans
+  in-flight entries on a rolling deploy. They flipped with the redis rework of
+  [document-stream.md](./document-stream.md), whose upgrade is stop-the-world with a migration
+  (see §6).
 - **"resource"** (the provisional tier name during design) is generic to the point of
   meaninglessness — worse, it was doing double duty: in authorization prose, *everything* is a
   resource (an org is a resource, a doc is a resource). "Resource" keeps exactly that abstract
@@ -137,7 +138,7 @@ The full rename set (breaking, one release):
 | room (concept) | a document on a branch (the sync unit) / `DocRef` (the `{org, docid, branch}` triple) |
 | `$room`, `Room` typedef | `$docRef`, `DocRef` |
 | `reqToRoom` | `reqToDocRef` |
-| stream keys `{prefix}:room:{org}:{docid}:{branch}` | `{prefix}:doc:{org}:{docid}:{branch}` — **deferred** (data-plane; needs a drain/dual-read migration). The key-builder names `encodeRoomName`/`decodeRoomName`/`encodeQuarantineName` keep their spelling until the keys flip |
+| stream keys `{prefix}:room:{org}:{docid}:{branch}` | `{prefix}:doc:{<org>}:{docid}:{branch}` — done with [document-stream.md](./document-stream.md) (`bin/migrate-redis.js` renames them). The key builders are `encodeDocKey`/`decodeDocKey`/`encodeQuarantineKey` in `src/redis/keys.js` |
 | `docid`, `branch` (params, columns, routes) | **unchanged** |
 | `deleteDoc(room)` | **name unchanged** — `deleteDoc(docRef)` already says what it does (deletes the document on that branch); a document-wide (all branches) cascade arrives with the deferred extensions |
 | `Persistence.listDocids(org)` | unchanged; plugin enumeration hook is `listDocuments` |

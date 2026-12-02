@@ -6,24 +6,24 @@ What each benchmark measures and why is in [README.md](./README.md).
 
 ## Environment
 
-|                 key |                                            value |
-|---------------------|--------------------------------------------------|
-|                date |                          2026-08-12 11:42:05 UTC |
-|              commit |                                          c505d03 |
-|              @y/hub |                                            0.6.0 |
-|                node |                                         v24.13.1 |
-|            platform |                  Linux 7.1.5-200.fc44.x86_64 x64 |
-|                 cpu | 13th Gen Intel(R) Core(TM) i7-1370P (20 threads) |
-|              memory |                                         62.4 GiB |
-|                disk |                                   377.6 GiB free |
-|     computePoolSize |                                                4 |
-|   taskDebounce (ms) |                                            30000 |
-|     taskConcurrency |                                                5 |
-|   connections swept |                            1, 10, 100, 500, 1500 |
-| docSizes swept (MB) |                                         0, 4, 20 |
-|     observers swept |                            1, 10, 100, 500, 1500 |
+|                 key |                                                 value |
+|---------------------|-------------------------------------------------------|
+|                date |                               2026-12-01 20:17:27 UTC |
+|              commit |                                         7dc6002-dirty |
+|              @y/hub |                                                0.11.0 |
+|                node |                                               v26.8.1 |
+|            platform |                       Linux 7.2.5-200.fc44.x86_64 x64 |
+|                 cpu | AMD Ryzen AI 9 HX PRO 370 w/ Radeon 890M (24 threads) |
+|              memory |                                              24.9 GiB |
+|                disk |                                        287.0 GiB free |
+|     computePoolSize |                                                     4 |
+|   taskDebounce (ms) |                                                 30000 |
+|     taskConcurrency |                                                     5 |
+|   connections swept |                                 1, 10, 100, 500, 1500 |
+| docSizes swept (MB) |                                              0, 4, 20 |
+|     observers swept |                                 1, 10, 100, 500, 1500 |
 
-S3 is MinIO on localhost, so sync and compaction times are **lower bounds** —
+S3 is RustFS on localhost, so sync and compaction times are **lower bounds** —
 real S3 or R2 latency has to be layered onto the `s3Ops` counts analytically.
 
 ## Y0: Fixtures and harness self-check
@@ -57,18 +57,18 @@ The load generator is a raw-protocol client that discards payloads — that is w
 
 |    S |   k | time (ms) | throughput (MB/s) |
 |------|-----|-----------|-------------------|
-|  1mb |   0 |    0.0061 |           164 017 |
-|  1mb |   1 |      39.1 |              25.6 |
-|  1mb |  10 |      39.8 |              25.1 |
-|  1mb | 100 |      41.8 |              24.0 |
-|  5mb |   0 |    0.0033 |         1 525 757 |
-|  5mb |   1 |     216.1 |              23.2 |
-|  5mb |  10 |     186.9 |              26.8 |
-|  5mb | 100 |     201.9 |              24.8 |
-| 20mb |   0 |   0.00055 |        36 637 158 |
-| 20mb |   1 |     827.9 |              24.2 |
-| 20mb |  10 |     813.3 |              24.6 |
-| 20mb | 100 |     882.6 |              22.7 |
+|  1mb |   0 |   0.00025 |         4 002 007 |
+|  1mb |   1 |      15.6 |              64.3 |
+|  1mb |  10 |      15.3 |              65.6 |
+|  1mb | 100 |      15.1 |              66.4 |
+|  5mb |   0 |    0.0015 |         3 243 346 |
+|  5mb |   1 |      75.0 |              66.7 |
+|  5mb |  10 |      77.0 |              65.0 |
+|  5mb | 100 |      84.8 |              59.0 |
+| 20mb |   0 |   0.00056 |        35 722 862 |
+| 20mb |   1 |     304.1 |              65.9 |
+| 20mb |  10 |     313.2 |              64.0 |
+| 20mb | 100 |     301.7 |              66.4 |
 
 `k` is the number of updates written since the last compaction. **The cliff is at the very first one.** With k=0 the merge is a single update and `Y.mergeUpdates` returns it unchanged; with k=1 the full document is decoded and re-encoded, and k=100 costs the same as k=1 because the pending updates are tiny next to the document. So a single cell edit since the last compaction makes every subsequent sync pay the full price — a benchmark that syncs only freshly compacted documents measures the first row of each block and misses the dominant term entirely.
 
@@ -76,9 +76,9 @@ The load generator is a raw-protocol client that discards payloads — that is w
 
 |    S | docSize (MB) | time (ms) | throughput (MB/s) | offloaded |
 |------|--------------|-----------|-------------------|-----------|
-|  1mb |         1.00 |      24.3 |              41.2 |       yes |
-|  5mb |         5.00 |      92.3 |              54.2 |       yes |
-| 20mb |         20.0 |     375.0 |              53.4 |       yes |
+|  1mb |         1.00 |      7.08 |             141.4 |       yes |
+|  5mb |         5.00 |      37.0 |             135.2 |       yes |
+| 20mb |         20.0 |     145.0 |             138.2 |       yes |
 
 Paid once per connection on every sync. `src/compute.js:313` asserts ~30–40 MB/s and uses it to justify the 512 KB inline/offload threshold — the `offloaded` column shows which side of that threshold each size falls on.
 
@@ -86,9 +86,9 @@ Paid once per connection on every sync. `src/compute.js:313` asserts ~30–40 MB
 
 |  cells | U (KB) | time (ms) | throughput (MB/s) |
 |--------|--------|-----------|-------------------|
-|    100 |   3.98 |      0.13 |              30.5 |
-|  1 000 |   40.4 |      0.96 |              40.9 |
-| 10 000 |  413.4 |      8.00 |              50.5 |
+|    100 |   3.98 |     0.032 |             120.0 |
+|  1 000 |   40.4 |      0.26 |             151.5 |
+| 10 000 |  413.4 |      2.80 |             144.0 |
 
 Runs on the main thread for every inbound message (`src/server.js:786`). Linear in the update, independent of document size — this is what makes writing tier B.
 
@@ -96,38 +96,38 @@ Runs on the main thread for every inbound message (`src/server.js:786`). Linear 
 
 |    S | docSize (MB) | time (ms) | throughput (MB/s) | Y.Doc heap (MB) | Y.Doc external (MB) | expansion factor |
 |------|--------------|-----------|-------------------|-----------------|---------------------|------------------|
-|  1mb |         1.00 |      68.4 |              14.6 |            13.2 |            0.000038 |             13.2 |
-|  5mb |         5.00 |     374.1 |              13.4 |            62.7 |                   0 |             12.5 |
-| 20mb |         20.0 |     1 713 |              11.7 |           227.4 |                   0 |             11.3 |
+|  1mb |         1.00 |      31.9 |              31.4 |            13.2 |                   0 |             13.2 |
+|  5mb |         5.00 |     166.5 |              30.1 |            62.7 |                   0 |             12.5 |
+| 20mb |         20.0 |     844.8 |              23.7 |           227.4 |                   0 |             11.3 |
 
 The `expansion factor` is heap bytes per serialized byte — the single most important constant for sizing workers, and the one that says what a document costs in a browser.
 
-### Y1.5 Merge a batch of N awareness updates
+### Y1.5 Encode a batch of N awareness states
 
-| state |     N | input (KB) | time (ms) | µs per state | server total for N subscribers (ms) |
-|-------|-------|------------|-----------|--------------|-------------------------------------|
-| small |     1 |      0.032 |      0.65 |        646.1 |                                0.65 |
-| small |    10 |       0.32 |      0.80 |         80.3 |                                8.03 |
-| small |   100 |       3.22 |      1.44 |         14.4 |                               143.8 |
-| small |   500 |       16.5 |      2.93 |         5.86 |                               1 464 |
-| small | 1 500 |       49.7 |      5.50 |         3.67 |                               8 256 |
-| large |     1 |       0.29 |      0.15 |        152.1 |                                0.15 |
-| large |    10 |       2.86 |      0.24 |         24.1 |                                2.41 |
-| large |   100 |       28.6 |      1.10 |         11.0 |                               109.6 |
-| large |   500 |      143.4 |      4.83 |         9.66 |                               2 416 |
-| large | 1 500 |      430.5 |      14.0 |         9.34 |                              21 012 |
+| state |     N | input (KB) | time (ms) | µs per state |
+|-------|-------|------------|-----------|--------------|
+| small |     1 |      0.028 |    0.0064 |         6.42 |
+| small |    10 |       0.28 |     0.019 |         1.85 |
+| small |   100 |       2.83 |      0.15 |         1.49 |
+| small |   500 |       14.2 |      0.56 |         1.12 |
+| small | 1 500 |       42.5 |      1.70 |         1.13 |
+| large |     1 |       0.28 |    0.0045 |         4.48 |
+| large |    10 |       2.81 |     0.011 |         1.12 |
+| large |   100 |       28.1 |      0.13 |         1.31 |
+| large |   500 |      140.6 |      0.38 |         0.75 |
+| large | 1 500 |      421.9 |      1.00 |         0.67 |
 
-This runs **once per subscriber per batch** (`src/server.js:636`), where a document update is a memcpy. Cost is dominated by a `JSON.parse` of every participant state and a `JSON.stringify` of every state of the merged result (`@y/protocols/src/awareness.js`), plus a throwaway `Awareness` + `Y.Doc` per call (`src/protocol.js:25`) — which is why `µs per state` is so high at N=1 and falls as the fixed cost is amortised. The last column is the number that matters: N participants present in a document means N states to merge **and** N subscribers to merge them for, so one presence tick costs the server `time × N` on a single thread.
+This runs **once per batch**: subscribers at the same cursor are handed the same entries and share the frame (`batchFrame` in `src/server.js`). The states are stored as json in redis and are copied into the frame, never parsed (`encodeAwarenessUpdate` in `src/redis/awareness.js`). Before awareness left the document stream, a merge of the batch ran once per subscriber and parsed every state.
 
 ### Y1.6 Structured-clone a buffer of size S to a compute worker
 
 |    S | clone (ms) | local scan (ms) | pool round-trip (ms) | clone rate (MB/s) |
 |------|------------|-----------------|----------------------|-------------------|
-|  1mb |       0.87 |            21.5 |                 32.7 |             1 150 |
-|  5mb |       2.17 |           111.7 |                111.1 |             2 307 |
-| 20mb |       19.8 |           371.8 |                415.7 |             1 012 |
+|  1mb |      0.050 |            7.24 |                 9.13 |            19 933 |
+|  5mb |       1.41 |            34.1 |                 37.6 |             3 545 |
+| 20mb |       6.01 |           136.0 |                142.6 |             3 336 |
 
-Payloads are sent without transfer (`src/compute.js:286`) because the caller reuses the buffer for syncStep2, so the main thread pays the clone on every offloaded merge and state-vector computation. What the clone costs the *main thread* is the `clone (ms)` column; `pool round-trip` is the wall-clock the caller waits, which is close to `local scan` because the work itself dominates — the offload buys event-loop availability, not latency.
+Payloads are sent without transfer (`src/compute.js:390`) because the buffer may be a view of one that is still in use, so the main thread pays the clone on every offloaded merge and sync-step computation. What the clone costs the *main thread* is the `clone (ms)` column; `pool round-trip` is the wall-clock the caller waits, which is close to `local scan` because the work itself dominates — the offload buys event-loop availability, not latency.
 
 ### Y1.7 Y1.1 and Y1.4 with USE_Y_NATIVE=1
 
@@ -139,33 +139,33 @@ _no data_
 
 ### Y2.1 Connect N clients to N distinct empty documents
 
-|     N | time (ms) | conn/s | syncTime p50 (ms) | syncTime p95 (ms) | syncTime p99 (ms) | syncTime max (ms) | dropped | serverMem rss (MB) | above baseline (MB) | MB per room | serverCpu (ms) |
-|-------|-----------|--------|-------------------|-------------------|-------------------|-------------------|---------|--------------------|---------------------|-------------|----------------|
-|     1 |      8.43 |  118.6 |              7.99 |              7.99 |              7.99 |              7.99 |       0 |              173.3 |                   0 |           0 |           2.72 |
-|    10 |      65.8 |  152.0 |              58.3 |              64.6 |              64.6 |              64.6 |       0 |              177.4 |                4.06 |        0.41 |           89.6 |
-|   100 |     108.8 |  919.0 |              77.6 |             102.9 |             106.6 |             106.6 |       0 |              183.3 |                  10 |        0.10 |           80.3 |
-|   500 |     304.5 |  1 642 |             272.5 |             280.3 |             281.1 |             281.4 |       0 |              224.7 |                51.4 |        0.10 |          289.8 |
-| 1 500 |     930.5 |  1 612 |             609.4 |             875.1 |             876.1 |             876.5 |       0 |              287.6 |               114.2 |       0.076 |          1 032 |
+|     N | time (ms) | conn/s | syncTime p50 (ms) | syncTime p95 (ms) | syncTime p99 (ms) | syncTime max (ms) | dropped | serverMem rss (MB) | above baseline (MB) | MB per doc | serverCpu (ms) |
+|-------|-----------|--------|-------------------|-------------------|-------------------|-------------------|---------|--------------------|---------------------|------------|----------------|
+|     1 |      4.91 |  203.7 |              4.72 |              4.72 |              4.72 |              4.72 |       0 |              213.8 |                   0 |          0 |           1.65 |
+|    10 |      27.9 |  359.0 |              25.8 |              27.3 |              27.3 |              27.3 |       0 |              213.8 |                   0 |          0 |           28.8 |
+|   100 |      50.4 |  1 983 |              43.1 |              46.8 |              47.4 |              47.4 |       0 |              213.8 |                   0 |          0 |           34.2 |
+|   500 |     168.1 |  2 974 |             125.4 |             136.2 |             139.8 |             140.7 |       0 |              205.8 |               -8.04 |     -0.016 |          142.3 |
+| 1 500 |     363.3 |  4 128 |             261.8 |             275.9 |             361.1 |             362.2 |       0 |              217.8 |                3.96 |     0.0026 |          316.6 |
 
-Each connection is also a new document, so this is the per-connection **and** per-document floor. Server baseline with nothing connected: 173.3 MB. Compare `MB per room` against Y2.2, where all N share one document: the difference is the cost of a document.
+Each connection is also a new document, so this is the per-connection **and** per-document floor. Server baseline with nothing connected: 213.8 MB. Compare `MB per doc` against Y2.2, where all N share one document: the difference is the cost of a document.
 
 ### Y2.2 Connect N clients to one empty document
 
 |     N | time (ms) | conn/s | syncTime p50 (ms) | syncTime p95 (ms) | syncTime p99 (ms) | syncTime max (ms) | dropped | serverMem rss (MB) | above baseline (MB) | MB per connection | serverCpu (ms) |
 |-------|-----------|--------|-------------------|-------------------|-------------------|-------------------|---------|--------------------|---------------------|-------------------|----------------|
-|     1 |      4.01 |  249.6 |              3.78 |              3.78 |              3.78 |              3.78 |       0 |              287.6 |                   0 |                 0 |           1.70 |
-|    10 |      15.6 |  640.7 |              11.8 |              14.4 |              14.4 |              14.4 |       0 |              287.6 |                   0 |                 0 |           16.0 |
-|   100 |      56.1 |  1 783 |              45.6 |              49.3 |              51.6 |              51.6 |       0 |              287.6 |                   0 |                 0 |           39.8 |
-|   500 |     216.0 |  2 315 |             197.5 |             201.4 |             202.0 |             202.1 |       0 |              287.6 |                   0 |                 0 |          255.4 |
-| 1 500 |     902.6 |  1 662 |             739.7 |             781.3 |             785.1 |             786.0 |       0 |              291.2 |                3.67 |            0.0024 |          859.5 |
+|     1 |      3.63 |  275.8 |              3.46 |              3.46 |              3.46 |              3.46 |       0 |              222.5 |                   0 |                 0 |           1.32 |
+|    10 |      5.76 |  1 735 |              4.34 |              4.87 |              4.87 |              4.87 |       0 |              222.5 |                   0 |                 0 |           3.97 |
+|   100 |      39.8 |  2 512 |              28.7 |              33.4 |              34.0 |              34.0 |       0 |              222.5 |                   0 |                 0 |           17.5 |
+|   500 |     140.3 |  3 564 |             102.6 |             112.3 |             113.5 |             114.4 |       0 |              222.6 |                0.19 |           0.00038 |           81.1 |
+| 1 500 |     329.3 |  4 555 |             232.5 |             294.1 |             296.7 |             297.1 |       0 |              222.8 |                0.38 |           0.00025 |          307.9 |
 
-One `WSUser` and one socket per connection; no `Y.Doc` per connection or per document, and no document cache anywhere in the heap. Server baseline with nothing connected: 287.6 MB.
+One `WSUser` and one socket per connection; no `Y.Doc` per connection or per document, and no document cache anywhere in the heap. Server baseline with nothing connected: 222.5 MB.
 
 ### Y2.3 Idle: hold N connections with no traffic
 
 |     N | hold (s) | rss start (MB) | rss end (MB) | drift (MB) | serverCpu (ms) | cpu per conn per s (µs) | dropped |
 |-------|----------|----------------|--------------|------------|----------------|-------------------------|---------|
-| 1 500 |       15 |          300.9 |        300.9 |          0 |          136.0 |                    6.05 |       0 |
+| 1 500 |       15 |          223.4 |        223.4 |          0 |           94.2 |                    4.19 |       0 |
 
 Confirms idle connections are genuinely tier A and that nothing accumulates. Any sustained positive drift here is a leak, and would compound over a deployment's uptime rather than over its load.
 
@@ -173,21 +173,21 @@ Confirms idle connections are genuinely tier A and that nothing accumulates. Any
 
 |   N |     S | syncBytes (MB) | time (ms) | syncTime p50 (ms) | syncTime p95 (ms) | syncTime p99 (ms) | syncTime max (ms) | dropped | serverMem peak (MB) | peak MB per concurrent sync | arrayBuffers (MB) | serverCpu (ms) | loopDelay p99 (ms) | queueDepth | s3 gets |
 |-----|-------|----------------|-----------|-------------------|-------------------|-------------------|-------------------|---------|---------------------|-----------------------------|-------------------|----------------|--------------------|------------|---------|
-| 150 | empty |      0.0000019 |      78.8 |              58.7 |              67.1 |              68.8 |              69.2 |       0 |               303.0 |                           — |              0.64 |           60.7 |               22.5 |          0 |       0 |
-| 150 |   4mb |           4.00 |     6 659 |             4 539 |             6 394 |             6 556 |             6 646 |       0 |               1 648 |                        2.74 |              64.2 |         28 683 |              200.7 |        128 |     300 |
-| 150 |  20mb |           20.0 |    30 214 |            19 114 |            29 331 |            30 187 |            30 211 |       0 |               6 521 |                        2.17 |              80.3 |        123 337 |              181.8 |        129 |     300 |
+| 100 | empty |      0.0000019 |      34.0 |              27.4 |              31.9 |              32.4 |              32.4 |       0 |               217.2 |                           — |              0.63 |           28.2 |               13.0 |          0 |       0 |
+| 100 |   4mb |           4.00 |     1 529 |             1 074 |             1 489 |             1 528 |             1 528 |       0 |               970.1 |                        2.42 |              36.5 |          7 079 |              125.7 |         78 |     200 |
+| 100 |  20mb |           20.0 |     6 282 |             4 051 |             6 165 |             6 271 |             6 271 |       0 |               3 654 |                        1.82 |              0.51 |         28 086 |              200.0 |         73 |     200 |
 
-Capped at `scale.joinStormMax` = 150 joiners, separately from the rest of the `connections` sweep: `peak MB per concurrent sync` below is per joiner **per MB of document**, so this is the one measurement bounded by RAM rather than CPU. Y2.5 is where larger populations are covered, by ramping them.
+Capped at `scale.joinStormMax` = 100 joiners, separately from the rest of the `connections` sweep: `peak MB per concurrent sync` below is per joiner **per MB of document**, so this is the one measurement bounded by RAM rather than CPU. Y2.5 is where larger populations are covered, by ramping them.
 
-The join storm: a deploy, a load-balancer failover, or everyone opening the same document at 09:00. The fetch, the state-vector scan and the merge are identical across concurrent joiners of the same document and are nevertheless recomputed for each one (`src/server.js:740-764`). The bytes sent are inherent; this work is not. `queueDepth` is the compute pool's unbounded queue, which holds full payloads.
+The join storm: a deploy, a load-balancer failover, or everyone opening the same document at 09:00. The fetch, the state-vector scan and the merge are identical across concurrent joiners of the same document and are nevertheless recomputed for each one (`initialSync` in `src/server.js`). The bytes sent are inherent; this work is not. `queueDepth` is the compute pool's unbounded queue, which holds full payloads.
 
 ### Y2.5 Connect N clients to one document of size S, ramped at r conn/s
 
 |   N |    S | target (conn/s) | achieved (conn/s) | syncTime p50 (ms) | syncTime p95 (ms) | syncTime p99 (ms) | syncTime max (ms) | dropped | serverMem peak (MB) | loopDelay p99 (ms) | queueDepth |
 |-----|------|-----------------|-------------------|-------------------|-------------------|-------------------|-------------------|---------|---------------------|--------------------|------------|
-| 300 | 20mb |               5 |              4.94 |             616.5 |             787.5 |             893.9 |             977.5 |       0 |               6 513 |               43.0 |          0 |
-| 300 | 20mb |              25 |              5.45 |            24 736 |            44 658 |            46 658 |            47 736 |       0 |               7 867 |              383.3 |        193 |
-| 300 | 20mb |             100 |              5.39 |            31 133 |            51 620 |            53 952 |            54 293 |       0 |               8 207 |              281.8 |        204 |
+| 200 | 20mb |               5 |              4.98 |             189.0 |             211.2 |             221.6 |             230.0 |       0 |               1 596 |               18.3 |          0 |
+| 200 | 20mb |              25 |              18.7 |             1 529 |             2 510 |             2 595 |             2 622 |       0 |               1 919 |               34.7 |         44 |
+| 200 | 20mb |             100 |              17.0 |             5 982 |             9 281 |            10 418 |            10 551 |       0 |               4 296 |              226.5 |        110 |
 
 The join rate one server sustains at this document size. Directly actionable: it is the number that says how fast you may roll a deploy. Where `achieved` falls below `target`, the server is the limit rather than the ramp.
 
@@ -195,10 +195,10 @@ The join rate one server sustains at this document size. Directly actionable: it
 
 |    S |   k | streamLen | pgRows | syncTime p50 (ms) | syncTime p95 (ms) | syncTime p99 (ms) | syncTime max (ms) | dropped | serverCpu (ms) | cpu per sync (ms) | s3 gets | s3 gets per sync |
 |------|-----|-----------|--------|-------------------|-------------------|-------------------|-------------------|---------|----------------|-------------------|---------|------------------|
-| 20mb |   0 |         0 |      1 |             1 325 |             1 870 |             1 870 |             1 870 |       0 |          6 965 |             696.5 |      20 |                2 |
-| 20mb |   1 |         1 |      1 |             4 919 |             5 409 |             5 409 |             5 409 |       0 |         29 001 |             2 900 |      20 |                2 |
-| 20mb |  10 |        10 |      1 |             4 735 |             5 303 |             5 303 |             5 303 |       0 |         28 384 |             2 838 |      20 |                2 |
-| 20mb | 100 |       100 |      1 |             4 804 |             5 280 |             5 280 |             5 280 |       0 |         27 821 |             2 782 |      20 |                2 |
+| 20mb |   0 |         0 |      1 |             603.8 |             747.3 |             747.3 |             747.3 |       0 |          2 919 |             291.9 |      20 |                2 |
+| 20mb |   1 |         1 |      1 |             1 783 |             1 982 |             1 982 |             1 982 |       0 |         11 509 |             1 151 |      20 |                2 |
+| 20mb |  10 |        10 |      1 |             1 708 |             1 878 |             1 878 |             1 878 |       0 |         10 953 |             1 095 |      20 |                2 |
+| 20mb | 100 |       100 |      1 |             1 639 |             1 806 |             1 806 |             1 806 |       0 |         10 674 |             1 067 |      20 |                2 |
 
 The sync cliff, over the network. Y1.1 showed the merge jumps to full price at the first pending update; this is the same effect end to end, plus the `pgRows` effect — every uncompacted row is an extra S3 GET on every sync.
 
@@ -208,9 +208,9 @@ The sync cliff, over the network. Y1.1 showed the merge jumps to full price at t
 
 |     S |   N | update (bytes) | time (ms) | updates/s | serverCpu (ms) | µs cpu per update | propagation p50 (ms) | propagation p95 (ms) | propagation p99 (ms) | propagation max (ms) | not delivered | loopDelay p99 (ms) | streamLen |
 |-------|-----|----------------|-----------|-----------|----------------|-------------------|----------------------|----------------------|----------------------|----------------------|---------------|--------------------|-----------|
-| empty | 500 |           56.8 |     504.4 |     991.2 |          134.6 |             269.1 |                 2.84 |                 4.41 |                 4.41 |                 4.41 |             0 |               10.6 |       520 |
-|   4mb | 500 |           56.8 |     512.6 |     975.4 |          217.5 |             435.0 |                 2.99 |                 4.34 |                 4.34 |                 4.34 |             0 |               14.1 |       520 |
-|  20mb | 500 |           56.8 |     506.0 |     988.1 |          208.3 |             416.6 |                 2.80 |                 4.35 |                 4.35 |                 4.35 |             0 |               11.8 |       520 |
+| empty | 500 |           56.8 |     502.0 |     995.9 |           79.0 |             158.0 |                 2.10 |                 3.00 |                 3.00 |                 3.00 |             0 |               11.2 |       520 |
+|   4mb | 500 |           56.8 |     501.8 |     996.4 |          129.0 |             258.0 |                 2.39 |                 3.17 |                 3.17 |                 3.17 |             0 |               10.8 |       520 |
+|  20mb | 500 |           56.8 |     502.3 |     995.4 |           63.1 |             126.3 |                 2.82 |                 3.65 |                 3.65 |                 3.65 |             0 |               10.9 |       520 |
 
 The individual-edit case. `µs cpu per update` should be flat across S: a write is a buffer copy plus one `Y.createContentIdsFromUpdate` scan plus a Redis `XADD`, and no document is built (`src/server.js:778-788`). Any dependence on S here would refute tier B.
 
@@ -218,9 +218,9 @@ The individual-edit case. `µs cpu per update` should be flat across S: a write 
 
 |  cells | update (KB) | bytes per cell | time (ms) | serverCpu (ms) | µs cpu per cell | loopDelay p99 (ms) |
 |--------|-------------|----------------|-----------|----------------|-----------------|--------------------|
-|    100 |        3.98 |           40.8 |     500.2 |           6.61 |            66.1 |               10.3 |
-|  1 000 |        40.4 |           41.4 |     500.0 |           10.8 |            10.8 |               10.3 |
-| 10 000 |       413.4 |           42.3 |     502.6 |           22.2 |            2.22 |               10.3 |
+|    100 |        3.98 |           40.8 |     499.7 |           9.39 |            93.9 |               10.4 |
+|  1 000 |        40.4 |           41.4 |     500.0 |           4.30 |            4.30 |               11.2 |
+| 10 000 |       413.4 |           42.3 |     500.7 |           16.4 |            1.64 |               10.4 |
 
 The agent flush. Compare `µs cpu per cell` here against Y3.1: if batching is cheaper per cell, agents should batch aggressively, and the whole cost model shifts from update *count* to update *bytes*.
 
@@ -228,9 +228,9 @@ The agent flush. Compare `µs cpu per cell` here against Y3.1: if batching is ch
 
 |   M | updates sent | time (ms) | serverCpu (ms) | µs cpu per update | loopDelay p99 (ms) | workerCpu (ms) | compactions | workerTime p95 (ms) |
 |-----|--------------|-----------|----------------|-------------------|--------------------|----------------|-------------|---------------------|
-|   1 |           10 |     2 004 |          202.1 |            20 213 |               10.4 |          440.9 |           1 |                  44 |
-|  50 |          500 |     2 018 |          394.0 |             788.1 |               10.5 |          900.9 |          50 |                  93 |
-| 200 |        2 000 |     2 040 |          785.8 |             392.9 |               11.1 |          2 269 |         200 |                  71 |
+|   1 |           10 |     2 003 |          294.3 |            29 433 |               11.2 |          309.3 |           1 |                  53 |
+|  50 |          500 |     2 015 |          500.9 |             1 002 |               11.3 |          747.6 |          50 |                  95 |
+| 200 |        2 000 |     2 028 |          567.2 |             283.6 |               10.9 |          1 357 |         200 |                  85 |
 
 Write throughput when load is spread over many documents. Every write is its own document, so there is no fan-out: the expectation is that the worker binds before the server does, because each document is compacted independently.
 
@@ -238,19 +238,21 @@ Write throughput when load is spread over many documents. Every write is its own
 
 |   M | updates sent | frames delivered | time (ms) | serverCpu (ms) | µs cpu per update | propagation p50 (ms) | propagation p95 (ms) | propagation p99 (ms) | propagation max (ms) | not delivered | loopDelay p99 (ms) | dropped |
 |-----|--------------|------------------|-----------|----------------|-------------------|----------------------|----------------------|----------------------|----------------------|---------------|--------------------|---------|
-|   1 |           10 |               30 |     2 004 |           88.3 |             8 830 |                    — |                    — |                    — |                    — |             0 |               10.6 |       0 |
-|  50 |          500 |            2 001 |     2 211 |          391.9 |             783.9 |                 3.58 |                 5.75 |                 6.70 |                 7.19 |             0 |               17.7 |       0 |
-| 200 |        2 000 |            6 401 |     2 051 |          1 888 |             944.0 |                 4.34 |                 9.38 |                 10.6 |                 11.1 |             0 |              146.7 |       0 |
+|   1 |           10 |               30 |     2 005 |           46.0 |             4 600 |                    — |                    — |                    — |                    — |             0 |               11.1 |       0 |
+|  50 |          500 |            1 500 |     2 009 |           93.7 |             187.3 |                 3.00 |                 4.20 |                 4.80 |                 4.94 |             0 |               11.2 |       0 |
+| 200 |        2 000 |            8 000 |     2 028 |          274.1 |             137.1 |                 3.73 |                 6.26 |                 6.85 |                 7.68 |             0 |               13.1 |       0 |
 
 The same write load concentrated on one document, so every writer is also a subscriber. The gap against Y3.3 at equal M *is* the per-subscriber delivery cost — that is the number `messages × subscribers` is multiplied by.
 
 ### Y3.5 M agents flushing a batch simultaneously to one document
 
-|   M | cells per flush | flush (KB) | total in (MB) | total out (MB) | time (ms) | serverCpu (ms) | propagation p50 (ms) | propagation p95 (ms) | propagation p99 (ms) | propagation max (ms) | not delivered | loopDelay p99 (ms) | loopDelay max (ms) | dropped |
-|-----|-----------------|------------|---------------|----------------|-----------|----------------|----------------------|----------------------|----------------------|----------------------|---------------|--------------------|--------------------|---------|
-|   1 |          10 000 |      413.4 |          0.40 |           0.40 |     3 152 |          262.0 |                 3.27 |                 83.6 |                 83.6 |                 83.6 |             0 |               10.6 |               71.2 |       0 |
-|  50 |          10 000 |      413.4 |          20.2 |          1 009 |    55 451 |         92 049 |                 3.55 |                7 297 |                7 297 |                7 297 |             3 |              1 563 |             46 641 |       0 |
-| 200 |          10 000 |      413.4 |          80.8 |          6 379 |   281 958 |        398 792 |                8 569 |                8 569 |                8 569 |                8 569 |            18 |             32 665 |             98 717 |       0 |
+|   M | cells per flush | flush (KB) | total in (MB) | total out (MB) | time (ms) | serverCpu (ms) | serverMem peak (MB) | propagation p50 (ms) | propagation p95 (ms) | propagation p99 (ms) | propagation max (ms) | not delivered | loopDelay p99 (ms) | loopDelay max (ms) | dropped |
+|-----|-----------------|------------|---------------|----------------|-----------|----------------|---------------------|----------------------|----------------------|----------------------|----------------------|---------------|--------------------|--------------------|---------|
+|   1 |          10 000 |      413.4 |          0.40 |           0.40 |     3 089 |          111.5 |               1 639 |                 2.87 |                 26.6 |                 26.6 |                 26.6 |             0 |               11.2 |               18.0 |       0 |
+|  50 |          10 000 |      413.4 |          20.2 |          1 009 |     4 196 |          1 587 |               1 856 |                 3.27 |                1 082 |                1 082 |                1 082 |             0 |               70.7 |              449.6 |       0 |
+| 100 |          10 000 |      413.4 |          40.4 |          4 038 |     7 460 |          4 583 |               4 873 |                 3.68 |                4 085 |                4 085 |                4 085 |             0 |              140.0 |              1 786 |       0 |
+
+Capped at `scale.flushStormMax` = 100 agents, separately from the `writers` sweep: a server delivers what was written within a short interval as one batch, so every one of the M sockets is handed one frame of M flushes. `serverMem peak` is where that shows.
 
 Bursty concentrated writes — the realistic worst case for an agent workload. `total out` against `total in` is the broadcast amplification. The propagation figures are a *separate* client making single small edits while the agents flush, i.e. what a human editing the same document feels; `loopDelay max` is the stall on the single relay thread that causes it.
 
@@ -260,52 +262,52 @@ Bursty concentrated writes — the realistic worst case for an agent workload. `
 
 |     N | edits | time (ms) | frames delivered | bytes out (KB) | serverCpu (ms) | µs cpu per update per observer | propagation p50 (ms) | propagation p95 (ms) | propagation p99 (ms) | propagation max (ms) | not delivered | loopDelay p99 (ms) |
 |-------|-------|-----------|------------------|----------------|----------------|--------------------------------|----------------------|----------------------|----------------------|----------------------|---------------|--------------------|
-|     1 |    50 |     2 016 |               70 |           3.71 |           67.4 |                          1 348 |                 2.87 |                 4.15 |                 4.15 |                 4.15 |             0 |               10.8 |
-|    10 |    50 |     2 017 |              700 |           36.6 |           76.1 |                          152.3 |                 3.05 |                 4.11 |                 4.41 |                 4.44 |             0 |               11.0 |
-|   100 |    50 |     2 016 |            7 000 |          370.8 |          200.9 |                           40.2 |                 3.50 |                 5.76 |                 7.38 |                 7.59 |             0 |               11.1 |
-|   500 |    50 |     2 016 |           35 000 |          1 855 |          395.7 |                           15.8 |                 9.20 |                 20.5 |                 28.3 |                 35.7 |             0 |               22.8 |
-| 1 500 |    50 |     2 001 |           58 500 |          4 897 |          1 076 |                           14.4 |                 18.6 |                 34.2 |                 44.3 |                 48.2 |             0 |               98.4 |
+|     1 |    50 |     2 013 |               70 |           3.71 |           63.5 |                          1 270 |                 2.15 |                 3.40 |                 3.40 |                 3.40 |             0 |               11.3 |
+|    10 |    50 |     2 014 |              700 |           37.1 |           60.6 |                          121.2 |                 2.49 |                 3.86 |                 4.00 |                 4.01 |             0 |               11.3 |
+|   100 |    50 |     2 029 |            7 000 |          370.8 |           76.3 |                           15.3 |                 3.50 |                 4.81 |                 5.12 |                 5.65 |             0 |               11.2 |
+|   500 |    50 |     2 025 |           35 000 |          1 854 |          147.8 |                           5.91 |                 5.13 |                 7.75 |                 8.27 |                 8.78 |             0 |               11.6 |
+| 1 500 |    50 |     2 013 |          105 000 |          5 559 |          399.8 |                           5.33 |                 10.6 |                 25.4 |                 36.9 |                 39.5 |             0 |               26.5 |
 
-Expected linear in N; the constant is what matters. y/hub merges and encodes the batch **once per subscriber** rather than once per batch (`src/server.js:633`), so it spends CPU where it only needed to spend bandwidth. That is a constant factor, not a worse curve — but a removable one. Divide a core-second by `µs cpu per update per observer` to get the observers one server sustains per update/s.
+Expected linear in N; the constant is what matters. A batch is merged and encoded once (`batchFrame` in `src/server.js`). Per subscriber the server compares the subscriber's clock and sends the frame. Divide a core-second by `µs cpu per update per observer` to get the observers one server sustains per update/s.
 
 ### Y4.2 One writer, N observers, with awareness enabled
 
 |     N | edits | time (ms) | awareness frames in | awareness frames out | serverCpu (ms) | µs cpu per update per observer | propagation p50 (ms) | propagation p95 (ms) | propagation p99 (ms) | propagation max (ms) | not delivered | loopDelay p99 (ms) | dropped |
 |-------|-------|-----------|---------------------|----------------------|----------------|--------------------------------|----------------------|----------------------|----------------------|----------------------|---------------|--------------------|---------|
-|     1 |    50 |     2 028 |                  50 |                   51 |          224.0 |                          4 479 |                 2.74 |                 3.87 |                 3.87 |                 3.87 |             0 |               11.0 |       0 |
-|    10 |    50 |     2 042 |                 500 |                  520 |          372.5 |                          745.0 |                 2.88 |                 4.27 |                 4.67 |                 4.80 |             0 |               13.0 |       0 |
-|   100 |    50 |     2 145 |               5 000 |                1 600 |          2 491 |                          498.2 |                 3.24 |                1 791 |                2 098 |                2 170 |             0 |              471.1 |       0 |
-|   500 |    50 |     2 719 |              25 000 |               14 468 |          3 185 |                          127.4 |                 9.35 |                9 571 |                9 577 |                9 579 |         2 500 |              760.7 |       0 |
-| 1 500 |    50 |     3 965 |              75 000 |               85 708 |         10 836 |                          144.5 |                    — |                    — |                    — |                    — |        30 000 |              8 493 |       0 |
+|     1 |    50 |     2 018 |                  50 |                   51 |           76.5 |                          1 531 |                 2.12 |                 2.91 |                 2.91 |                 2.91 |             0 |               11.2 |       0 |
+|    10 |    50 |     2 040 |                 500 |                  510 |           98.1 |                          196.2 |                 2.92 |                 3.99 |                 4.03 |                 4.04 |             0 |               11.3 |       0 |
+|   100 |    50 |     2 106 |               5 000 |                8 100 |          213.2 |                           42.6 |                 2.72 |                 3.63 |                 4.06 |                 4.34 |             0 |               11.3 |       0 |
+|   500 |    50 |     2 819 |              25 000 |               48 500 |          1 346 |                           53.8 |                 6.02 |                 10.7 |                 14.8 |                 17.8 |             0 |               25.9 |       0 |
+| 1 500 |    50 |    11 565 |              75 000 |              109 500 |          4 879 |                           65.0 |                 11.3 |                 25.5 |                 29.8 |                 33.0 |             0 |              131.7 |       0 |
 
-The same load as Y4.1 with every observer also emitting presence. The difference against Y4.1 is the price of presence. Merging awareness `JSON.parse`s every participant state and `JSON.stringify`s every state of the merged result, once per subscriber — where a document update is a memcpy.
+The same load as Y4.1 with every observer also emitting presence. The difference against Y4.1 is the price of presence. Every presence update is a write to redis and a notification (`src/redis/awareness.js`), and every subscriber is sent the states that changed since its cursor: N clients that tick together cost N writes and up to N × N states on the wire. The states are stored as json and copied into the frame, never parsed.
 
 ### Y4.3 N clients emitting presence at 1 Hz, no document edits
 
 | state |     N | ticks | frames in | frames out | time (ms) | serverCpu (ms) | cpu utilisation (%) | µs cpu per presence tick | loopDelay p99 (ms) | dropped |
 |-------|-------|-------|-----------|------------|-----------|----------------|---------------------|--------------------------|--------------------|---------|
-| small |     1 |     5 |         5 |          5 |     6 002 |           63.4 |                1.06 |                   12 682 |               10.7 |       0 |
-| small |    10 |     5 |        50 |         91 |     6 005 |           88.8 |                1.48 |                    1 775 |               10.7 |       0 |
-| small |   100 |     5 |       500 |      1 201 |     6 014 |          601.5 |                10.0 |                    1 203 |               32.9 |       0 |
-| small |   500 |     5 |     2 500 |      5 500 |     6 061 |          6 265 |               103.4 |                    2 506 |              1 126 |       0 |
-| small | 1 500 |     5 |     7 500 |      7 497 |     6 163 |          9 385 |               152.3 |                    1 251 |              4 689 |       0 |
-| large |     1 |     5 |         5 |          5 |     6 001 |           63.6 |                1.06 |                   12 712 |               10.5 |       0 |
-| large |    10 |     5 |        50 |         91 |     6 005 |           84.9 |                1.41 |                    1 699 |               10.5 |       0 |
-| large |   100 |     5 |       500 |      1 501 |     6 015 |          1 247 |                20.7 |                    2 494 |               69.7 |       0 |
-| large |   500 |     5 |     2 500 |      3 501 |     6 068 |          8 044 |               132.6 |                    3 217 |              1 653 |       0 |
-| large | 1 500 |     5 |     7 500 |      6 000 |     6 221 |         10 922 |               175.6 |                    1 456 |              7 667 |       0 |
+| small |     1 |     5 |         5 |          5 |     6 005 |           30.7 |                0.51 |                    6 138 |               10.7 |       0 |
+| small |    10 |     5 |        50 |         50 |     6 005 |           46.6 |                0.78 |                    932.6 |               10.9 |       0 |
+| small |   100 |     5 |       500 |      1 200 |     6 013 |           64.2 |                1.07 |                    128.4 |               10.5 |       0 |
+| small |   500 |     5 |     2 500 |      8 500 |     6 038 |          122.2 |                2.02 |                     48.9 |               11.8 |       0 |
+| small | 1 500 |     5 |     7 500 |     24 000 |     6 091 |          323.6 |                5.31 |                     43.1 |               23.9 |       0 |
+| large |     1 |     5 |         5 |          5 |     6 003 |           28.8 |                0.48 |                    5 766 |               10.4 |       0 |
+| large |    10 |     5 |        50 |         50 |     6 001 |           37.9 |                0.63 |                    757.4 |               10.6 |       0 |
+| large |   100 |     5 |       500 |        900 |     6 012 |           50.4 |                0.84 |                    100.8 |               10.7 |       0 |
+| large |   500 |     5 |     2 500 |      7 500 |     6 038 |          222.3 |                3.68 |                     88.9 |               12.4 |       0 |
+| large | 1 500 |     5 |     7 500 |     24 000 |     6 102 |          613.5 |                10.1 |                     81.8 |               33.9 |       0 |
 
-Awareness alone: the batch is largest relative to the payload, and the per-subscriber JSON constant is least diluted by anything else. `cpu utilisation` is the fraction of one core the relay thread is spending purely on presence — at 100% the event loop is saturated and every other operation on that pod queues behind it.
+Awareness alone: the batch is largest relative to the payload, and nothing else dilutes what a presence update costs. `cpu utilisation` is the fraction of one core the relay thread is spending purely on presence — at 100% the event loop is saturated and every other operation on that pod queues behind it.
 
 ### Y4.4 Y4.1 across 2 and 3 server processes
 
 | servers |     N | observers per server | time (ms) | frames delivered | serverCpu total (ms) | serverCpu per server (ms) | propagation p50 (ms) | propagation p95 (ms) | propagation p99 (ms) | propagation max (ms) | not delivered | loopDelay p99 worst pod (ms) |
 |---------|-------|----------------------|-----------|------------------|----------------------|---------------------------|----------------------|----------------------|----------------------|----------------------|---------------|------------------------------|
-|       1 | 1 500 |                1 500 |     2 013 |           60 000 |                1 075 |                     1 075 |                 20.2 |                 40.2 |                 53.2 |                 57.3 |             0 |                         84.7 |
-|       2 | 1 500 |                  750 |     2 378 |          102 000 |                1 518 |                     759.1 |                 16.4 |                 34.0 |                 39.9 |                 45.8 |             0 |                         32.6 |
-|       3 | 1 500 |                  500 |     2 300 |          102 500 |                2 046 |                     682.1 |                 13.7 |                 32.8 |                 41.3 |                 51.2 |             0 |                         41.9 |
+|       1 | 1 500 |                1 500 |     2 009 |          105 000 |                358.9 |                     358.9 |                 10.5 |                 18.8 |                 24.2 |                 29.7 |             0 |                         19.4 |
+|       2 | 1 500 |                  750 |     2 009 |          105 000 |                449.3 |                     224.7 |                 9.57 |                 17.0 |                 20.7 |                 23.5 |             0 |                         11.0 |
+|       3 | 1 500 |                  500 |     2 009 |          105 000 |                553.2 |                     184.4 |                 9.58 |                 16.0 |                 20.0 |                 23.0 |             0 |                         11.1 |
 
-Confirms fan-out cost partitions across pods: total CPU should stay roughly flat while per-pod CPU and the worst pod's event-loop delay fall with the number of servers. This is what justifies "add a server" as the remedy for the awareness cost in Y4.2 and Y4.3. Note that all pods share one Redis, and the Redis read is shared across all documents in a process (`src/stream.js:292`).
+Confirms fan-out cost partitions across pods: total CPU should stay roughly flat while per-pod CPU and the worst pod's event-loop delay fall with the number of servers. This is what justifies "add a server" as the remedy for the awareness cost in Y4.2 and Y4.3. Note that all pods share one Redis, and each pod reads a document only when a write to it was announced (`src/redis/subscriptions.js`).
 
 ## Y5: What does a document's lifetime cost?
 
@@ -313,7 +315,7 @@ Confirms fan-out cost partitions across pods: total CPU should stay roughly flat
 
 | target (MB) | written by clients (MB) | chunks | time (s) | compactions | workerTime total (ms) | workerTime p95 (ms) | workerMem peak (MB) | s3 puts | s3 written (MB) | s3 gets | write amplification | streamLen max | pgRows max |
 |-------------|-------------------------|--------|----------|-------------|-----------------------|---------------------|---------------------|---------|-----------------|---------|---------------------|---------------|------------|
-|          20 |                    20.1 |     80 |     6.04 |           1 |                 6 911 |               6 911 |               835.2 |       4 |            27.9 |       0 |                1.39 |            80 |          0 |
+|          20 |                    20.1 |     80 |     3.36 |           1 |                 6 043 |               6 043 |               757.9 |       4 |            27.9 |       0 |                1.39 |            80 |          0 |
 
 The headline result is `write amplification`: bytes pushed to S3 per byte of document the clients actually wrote. Every compaction rewrites the whole document *and* its nongc twin, so building a document incrementally costs far more than its final size — this is the number that decides whether an agent workload is affordable.
 
@@ -321,21 +323,21 @@ The headline result is `write amplification`: bytes pushed to S3 per byte of doc
 
 | taskDebounce (ms) | written (MB) | time (s) | compactions | workerTime total (ms) | s3 written (MB) | write amplification | streamLen max | pgRows max | syncTime after growth (ms) |
 |-------------------|--------------|----------|-------------|-----------------------|-----------------|---------------------|---------------|------------|----------------------------|
-|               500 |         20.1 |     6.28 |           4 |                10 432 |            60.6 |                3.02 |            76 |          1 |                      725.5 |
-|             2 000 |         20.1 |     6.13 |           2 |                 8 137 |            40.5 |                2.02 |            60 |          1 |                      616.0 |
-|            10 000 |         20.1 |     5.81 |           1 |                 7 140 |            27.9 |                1.39 |            80 |          0 |                      661.6 |
+|               500 |         20.1 |     3.35 |           2 |                 7 530 |            41.9 |                2.09 |            80 |          0 |                      247.0 |
+|             2 000 |         20.1 |     3.43 |           1 |                 6 014 |            27.9 |                1.39 |            80 |          0 |                      289.9 |
+|            10 000 |         20.1 |     3.36 |           1 |                 6 215 |            27.9 |                1.39 |            80 |          0 |                      257.1 |
 
 The central trade-off. Compacting less often means less rewriting, but longer Redis streams, more uncompacted Postgres rows, more S3 GETs per sync, and a slower sync. Read `write amplification` against `syncTime after growth` to pick a setting for your growth rate.
 
-**This parameter used to have a floor that was not about the trade-off at all**: `taskDebounce` is the `XAUTOCLAIM` min-idle-time, and a worker re-claimed with its own consumer name, so any value below the actual compaction time made it run the same task twice (see Y6.2). The worker now renews the lease of a running task, so values under the compaction times in Y5.1 measure the trade-off rather than a broken configuration.
+**This parameter used to have a floor that was not about the trade-off at all**: `taskDebounce` was the `XAUTOCLAIM` min-idle-time, and a worker re-claimed with its own consumer name, so any value below the actual compaction time made it run the same task twice (see Y6.2). The worker now renews the lease of a running task, so values under the compaction times in Y5.1 measure the trade-off rather than a broken configuration.
 
 ### Y5.3 Compact a document of size S: fresh vs. churned vs. row-churn
 
 |  variant |   S |  cells | input (MB) | gcDoc (MB) | nongcDoc (MB) | workerTime (ms) | workerMem peak (MB) | s3 puts | s3 written (MB) |
 |----------|-----|--------|------------|------------|---------------|-----------------|---------------------|---------|-----------------|
-|    fresh | 4mb | 99 200 |       4.00 |       4.00 |          4.00 |             721 |               303.9 |       4 |            8.01 |
-|  churned | 4mb | 99 200 |       40.9 |       16.3 |          40.9 |           3 691 |               974.5 |       4 |            57.2 |
-| rowChurn | 4mb | 99 200 |       6.02 |       4.79 |          6.02 |             880 |               969.1 |       4 |            10.8 |
+|    fresh | 4mb | 99 200 |       4.00 |       4.00 |          4.00 |             335 |               282.7 |       4 |            8.01 |
+|  churned | 4mb | 99 200 |       40.9 |       16.3 |          40.9 |           1 830 |               966.9 |       4 |            57.2 |
+| rowChurn | 4mb | 99 200 |       6.02 |       4.79 |          6.02 |             634 |               367.2 |       4 |            10.8 |
 
 The worker persists **both** the gc and the nongc document (`src/index.js:85`). Overwriting a cell tombstones the old value, so a spreadsheet worked on for a week can be modest in gc and enormous in nongc — `nongcDoc` against `gcDoc` is how much the history actually costs, and it is paid on every single compaction, not once.
 
@@ -343,9 +345,9 @@ The worker persists **both** the gc and the nongc document (`src/index.js:85`). 
 
 | taskConcurrency | documents | S each | time (s) | tasks/s | compactions | workerTime p95 (ms) | workerMem peak (MB) | peak MB per concurrent task | errors | drained |
 |-----------------|-----------|--------|----------|---------|-------------|---------------------|---------------------|-----------------------------|--------|---------|
-|               1 |         2 |    4mb |     32.7 |   0.061 |           2 |                 608 |               401.5 |                       401.5 |      0 |     yes |
-|               3 |         6 |    4mb |     34.3 |    0.17 |           6 |               1 599 |               450.3 |                       150.1 |      0 |     yes |
-|               8 |        16 |    4mb |     38.2 |    0.42 |          16 |               4 230 |               521.5 |                        65.2 |      0 |     yes |
+|               1 |         2 |    4mb |     61.0 |   0.033 |           2 |                 309 |               325.7 |                       325.7 |      0 |     yes |
+|               3 |         6 |    4mb |     63.2 |   0.095 |           6 |                 853 |               420.7 |                       140.2 |      0 |     yes |
+|               8 |        16 |    4mb |     64.5 |    0.25 |          16 |               1 743 |               589.7 |                        73.7 |      0 |     yes |
 
 `bin/yhub.js` ships `taskConcurrency: 5`; `tests/utils.js` uses 500. At 40 MB one of those is wrong, and this is where the OOM boundary is. Peak worker memory is roughly `expansion factor × (gc + nongc) × taskConcurrency` — cross-check against the `Y.Doc` expansion factor from Y1.4.
 
@@ -353,23 +355,23 @@ The worker persists **both** the gc and the nongc document (`src/index.js:85`). 
 
 | t (s) | streamLen | pgRows | edits sent | compactions | workerTime p95 (ms) | workerCpu (ms) | s3 written (MB) |
 |-------|-----------|--------|------------|-------------|---------------------|----------------|-----------------|
-|  1.02 |        10 |      1 |            |             |                     |                |                 |
+|  1.01 |        10 |      1 |            |             |                     |                |                 |
 |  2.03 |        20 |      1 |            |             |                     |                |                 |
-|  3.05 |        30 |      1 |            |             |                     |                |                 |
-|  4.06 |        40 |      1 |            |             |                     |                |                 |
-|  5.08 |        50 |      1 |            |             |                     |                |                 |
-|  6.10 |        60 |      1 |            |             |                     |                |                 |
-|  7.11 |        70 |      1 |            |             |                     |                |                 |
-|  8.13 |        80 |      1 |            |             |                     |                |                 |
-|  9.14 |        90 |      1 |            |             |                     |                |                 |
-|  10.2 |       100 |      1 |            |             |                     |                |                 |
-|  11.2 |       110 |      1 |            |             |                     |                |                 |
-|  12.2 |       120 |      1 |            |             |                     |                |                 |
+|  3.04 |        30 |      1 |            |             |                     |                |                 |
+|  4.05 |        40 |      1 |            |             |                     |                |                 |
+|  5.07 |        50 |      1 |            |             |                     |                |                 |
+|  6.08 |        60 |      1 |            |             |                     |                |                 |
+|  7.09 |        70 |      1 |            |             |                     |                |                 |
+|  8.10 |        80 |      1 |            |             |                     |                |                 |
+|  9.11 |        90 |      1 |            |             |                     |                |                 |
+|  10.1 |       100 |      1 |            |             |                     |                |                 |
+|  11.1 |       110 |      1 |            |             |                     |                |                 |
+|  12.1 |       120 |      1 |            |             |                     |                |                 |
 |  13.2 |       130 |      1 |            |             |                     |                |                 |
 |  14.2 |       140 |      1 |            |             |                     |                |                 |
-| TOTAL |           |        |        148 |           0 |                   0 |          101.1 |               0 |
+| TOTAL |           |        |        149 |           0 |                   0 |           74.9 |               0 |
 
-Is compaction keeping up? A flat `streamLen` and `pgRows` mean yes. Rising ones mean no — and because every uncompacted row is an extra S3 GET on every sync, every sync is getting more expensive while it happens. This is the metric to alert on in production.
+Is compaction keeping up? A flat `pgRows` means yes. A rising one means no — and because every uncompacted row is an extra S3 GET on every sync, every sync is getting more expensive while it happens. This is the metric to alert on in production. `streamLen` says less: an entry stays in the stream for `minMessageLifetime` (60 s by default) whether it was compacted or not, so the stream holds the last minute of edits and grows for as long as this benchmark holds.
 
 ## Y6: The target scenario
 
@@ -377,7 +379,7 @@ Is compaction keeping up? A flat `streamLen` and `pgRows` mean yes. Rising ones 
 
 | users | docs |   S | awareness | servers | workers | connect+sync (ms) | syncTime p50 (ms) | syncTime p99 (ms) | syncTime max (ms) | bytes out (MB) | propagation p50 (ms) | propagation p95 (ms) | propagation p99 (ms) | propagation max (ms) | not delivered | serverMem peak (MB) | serverCpu (ms) | loopDelay p99 (ms) | queueDepth | workerMem peak (MB) | workerTime p95 (ms) | compactions | s3 written (MB) | dropped | total (s) |
 |-------|------|-----|-----------|---------|---------|-------------------|-------------------|-------------------|-------------------|----------------|----------------------|----------------------|----------------------|----------------------|---------------|---------------------|----------------|--------------------|------------|---------------------|---------------------|-------------|-----------------|---------|-----------|
-|   500 |  500 | 4mb |        no |       1 |       1 |            18 834 |            12 324 |            18 579 |            18 772 |          2 008 |                    — |                    — |                    — |                    — |             0 |               3 043 |         87 748 |               13.4 |        432 |               2 045 |               1 401 |         500 |           4 014 |       0 |      23.6 |
+|   500 |  500 | 4mb |        no |       1 |       1 |             7 221 |             4 825 |             7 137 |             7 171 |          2 008 |                    — |                    — |                    — |                    — |             0 |               2 641 |         36 196 |               12.3 |        423 |               1 875 |                 654 |         500 |           4 014 |       0 |      10.8 |
 
 The spread case: everyone in their own document. No fan-out at all, so this isolates the per-connection and per-document costs plus the worker load of many independent compactions. If your load looks like this, y/hub's design is well matched to it and the expected bottleneck is Redis and Postgres rather than the server process.
 
@@ -385,18 +387,18 @@ The spread case: everyone in their own document. No fan-out at all, so this isol
 
 | users | docs |   S | awareness | servers | workers | connect+sync (ms) | syncTime p50 (ms) | syncTime p99 (ms) | syncTime max (ms) | bytes out (MB) | propagation p50 (ms) | propagation p95 (ms) | propagation p99 (ms) | propagation max (ms) | not delivered | serverMem peak (MB) | serverCpu (ms) | loopDelay p99 (ms) | queueDepth | workerMem peak (MB) | workerTime p95 (ms) | compactions | s3 written (MB) | dropped | total (s) |
 |-------|------|-----|-----------|---------|---------|-------------------|-------------------|-------------------|-------------------|----------------|----------------------|----------------------|----------------------|----------------------|---------------|---------------------|----------------|--------------------|------------|---------------------|---------------------|-------------|-----------------|---------|-----------|
-|   500 |    1 | 4mb |        no |       1 |       1 |            20 627 |            13 688 |            20 518 |            20 611 |          4 607 |                 7.52 |                5 102 |               14 914 |               14 990 |           295 |               3 559 |        187 618 |               28.6 |        473 |               1 927 |              26 358 |           3 |            43.7 |       0 |     120.2 |
-|   500 |    1 | 4mb |       yes |       1 |       1 |            19 509 |            12 750 |            19 402 |            19 466 |          5 127 |                 11.3 |               11 149 |               11 154 |               11 154 |           350 |               3 518 |        207 024 |               22.4 |        472 |               1 134 |              20 679 |           4 |            56.0 |       0 |     140.8 |
+|   500 |    1 | 4mb |        no |       1 |       1 |             7 646 |             5 201 |             7 588 |             7 626 |          4 918 |                 3.84 |                 5.94 |                 8.01 |                 9.65 |             0 |               2 952 |         37 392 |               12.9 |        469 |               1 054 |              22 478 |           1 |            16.0 |       0 |      11.3 |
+|   500 |    1 | 4mb |       yes |       1 |       1 |             7 607 |             5 194 |             7 539 |             7 567 |          5 213 |                 6.18 |                 9.68 |                 11.0 |                 11.1 |             0 |               2 919 |         36 261 |               13.2 |        467 |               800.5 |              20 559 |           1 |            16.0 |       0 |      11.8 |
 
-**A yhub bug this benchmark surfaced, since fixed.** With a *single* worker and plenty of disk, compactions here failed with `duplicate key value violates unique constraint`: `taskDebounce` is the `XAUTOCLAIM` min-idle-time, and `claimTasks` reclaimed using the worker's own consumer name with no guard against tasks it was already running, so a compaction outliving `taskDebounce` was handed straight back to the same worker and ran twice concurrently. Under 500 connected clients a 4 MB compaction easily exceeds 10s. The worker now renews the lease of the tasks it is running and skips claims for tasks already in flight (`Stream.renewTasks`, `src/index.js`), so `taskDebounce` no longer has to exceed worst-case compaction time.
+**A yhub bug this benchmark surfaced, since fixed.** With a *single* worker and plenty of disk, compactions here failed with `duplicate key value violates unique constraint`: `taskDebounce` was the `XAUTOCLAIM` min-idle-time, and `claimTasks` reclaimed using the worker's own consumer name with no guard against tasks it was already running, so a compaction outliving `taskDebounce` was handed straight back to the same worker and ran twice concurrently. Under 500 connected clients a 4 MB compaction easily exceeds 10s. The worker now renews the lease of the tasks it is running and skips claims for tasks already in flight (`renewLeases` and `claimTasks` in `src/worker.js`), so `taskDebounce` no longer has to exceed worst-case compaction time.
 
-The concentrated case, and the hard one. Everything is `messages × subscribers`, every joiner independently fetches, merges and scans the same document, and the awareness row adds a JSON round-trip per participant state per subscriber on top. The gap between the two rows is the price of presence on a large shared document.
+The concentrated case, and the hard one. Everything is `messages × subscribers`, every joiner independently fetches, merges and scans the same document, and the awareness row adds a write to redis per presence update, and the changed states sent to every subscriber, on top. The gap between the two rows is the price of presence on a large shared document.
 
 ### Y6.3 Users across a moderate number of documents
 
 | users | docs |   S | awareness | servers | workers | connect+sync (ms) | syncTime p50 (ms) | syncTime p99 (ms) | syncTime max (ms) | bytes out (MB) | propagation p50 (ms) | propagation p95 (ms) | propagation p99 (ms) | propagation max (ms) | not delivered | serverMem peak (MB) | serverCpu (ms) | loopDelay p99 (ms) | queueDepth | workerMem peak (MB) | workerTime p95 (ms) | compactions | s3 written (MB) | dropped | total (s) |
 |-------|------|-----|-----------|---------|---------|-------------------|-------------------|-------------------|-------------------|----------------|----------------------|----------------------|----------------------|----------------------|---------------|---------------------|----------------|--------------------|------------|---------------------|---------------------|-------------|-----------------|---------|-----------|
-|   500 |   50 | 4mb |        no |       1 |       1 |            19 384 |            12 756 |            19 262 |            19 376 |          2 061 |                 3.88 |                 4.99 |                 5.15 |                 5.15 |             0 |               3 414 |         84 177 |               18.9 |        470 |               1 969 |               1 389 |          50 |           408.6 |       0 |      24.1 |
+|   500 |   50 | 4mb |        no |       1 |       1 |             7 885 |             5 291 |             7 828 |             7 860 |          2 061 |                 2.26 |                 3.24 |                 3.29 |                 3.29 |             0 |               2 942 |         36 944 |               11.8 |        469 |               1 714 |                 818 |          50 |           408.6 |       0 |      11.5 |
 
 A plausible real distribution — teams of ten or so per document.
 
@@ -404,7 +406,7 @@ A plausible real distribution — teams of ten or so per document.
 
 | users | docs |   S | awareness | servers | workers | connect+sync (ms) | syncTime p50 (ms) | syncTime p99 (ms) | syncTime max (ms) | bytes out (MB) | propagation p50 (ms) | propagation p95 (ms) | propagation p99 (ms) | propagation max (ms) | not delivered | serverMem peak (MB) | serverCpu (ms) | loopDelay p99 (ms) | queueDepth | workerMem peak (MB) | workerTime p95 (ms) | compactions | s3 written (MB) | dropped | total (s) |
 |-------|------|-----|-----------|---------|---------|-------------------|-------------------|-------------------|-------------------|----------------|----------------------|----------------------|----------------------|----------------------|---------------|---------------------|----------------|--------------------|------------|---------------------|---------------------|-------------|-----------------|---------|-----------|
-|   500 |    5 | 4mb |        no |       1 |       1 |            19 746 |            12 990 |            19 629 |            19 724 |          2 585 |                 3.21 |               13 640 |               14 603 |               14 835 |             8 |               3 608 |        104 442 |               65.4 |        469 |               1 935 |               3 859 |           5 |            48.1 |       0 |      44.0 |
+|   500 |    5 | 4mb |        no |       1 |       1 |             7 425 |             5 003 |             7 344 |             7 395 |          2 586 |                 2.28 |                 2.96 |                 3.26 |                 3.57 |             0 |               3 010 |         35 151 |               12.3 |        471 |               1 367 |               1 926 |           5 |            48.1 |       0 |      11.0 |
 
 Locates the crossover between Y6.1 and Y6.2 — the point where fan-out starts to dominate the per-connection floor.
 
@@ -412,7 +414,7 @@ Locates the crossover between Y6.1 and Y6.2 — the point where fan-out starts t
 
 | users | docs |   S | awareness | servers | workers | connect+sync (ms) | syncTime p50 (ms) | syncTime p99 (ms) | syncTime max (ms) | bytes out (MB) | propagation p50 (ms) | propagation p95 (ms) | propagation p99 (ms) | propagation max (ms) | not delivered | serverMem peak (MB) | serverCpu (ms) | loopDelay p99 (ms) | queueDepth | workerMem peak (MB) | workerTime p95 (ms) | compactions | s3 written (MB) | dropped | total (s) |
 |-------|------|-----|-----------|---------|---------|-------------------|-------------------|-------------------|-------------------|----------------|----------------------|----------------------|----------------------|----------------------|---------------|---------------------|----------------|--------------------|------------|---------------------|---------------------|-------------|-----------------|---------|-----------|
-|   500 |    1 | 4mb |       yes |       3 |       3 |            14 007 |             9 384 |            13 804 |            13 968 |          5 122 |                 6.26 |                7 264 |                7 408 |                7 432 |           150 |               1 340 |        359 449 |               40.8 |        131 |               704.8 |              38 371 |           2 |            31.9 |       0 |      71.8 |
+|   500 |    1 | 4mb |       yes |       3 |       3 |             4 484 |             2 949 |             4 395 |             4 438 |          5 214 |                 4.88 |                 8.15 |                 9.09 |                 9.22 |             0 |               1 141 |         61 415 |               12.3 |        119 |               634.7 |              20 291 |           1 |            16.0 |       0 |      8.74 |
 
 What it takes to make the hard case work, and therefore the scaling recommendation. Compare against the awareness row of Y6.2: per-pod CPU and event-loop delay should fall roughly with the number of pods, because fan-out partitions. The joins do not partition — every pod still fetches and merges the document for every one of its own joiners.
 
@@ -422,7 +424,7 @@ What it takes to make the hard case work, and therefore the scaling recommendati
 
 | agents | target each (MB) | written by clients (MB) | write time (s) | drain time (s) | compactions | workerTime p95 (ms) | workerMem peak (MB) | s3 puts | s3 written (MB) | write amplification | streamLen max | drained |
 |--------|------------------|-------------------------|----------------|----------------|-------------|---------------------|---------------------|---------|-----------------|---------------------|---------------|---------|
-|      4 |               20 |                    80.2 |           7.00 |           35.5 |           4 |              11 502 |               2 331 |      16 |           111.6 |                1.39 |             0 |     yes |
+|      4 |               20 |                    80.2 |           3.41 |           66.0 |           4 |               7 301 |               2 181 |      16 |           111.6 |                1.39 |             0 |     yes |
 
 The agent workload at scale — Y5.1 multiplied. This is likely the binding constraint for an agent-heavy deployment, and it is a **worker** constraint rather than a server one: the writes themselves are cheap, but every one of them triggers another whole-document rewrite. `drained: no` means compaction never caught up within the timeout.
 
@@ -458,29 +460,68 @@ _no data_
 
 **Not run** — no editing trace supplied. Y7 replays a real customer document and its real edits, which measures shapes the synthetic fixtures cannot: opaque bulk blobs, very few CRDT structs for the byte count, and an edit distribution nobody tuned. Drop one at `benchmarks/custom-trace.anyenc` (format in [TRACE-FORMAT.md](../TRACE-FORMAT.md)) and this group runs automatically. The file is gitignored on purpose.
 
+## Left behind
+
+What remained after each benchmark that used the cluster, once its clients were closed and
+its org was purged. `retained` is the heap and the buffers of the hub processes of a role
+after a forced GC. The processes stay the same from one row to the next unless a benchmark
+asked for another cluster (Y4.4, Y5.2, Y5.4 and Y6.5 do), so a figure that keeps growing
+while nothing is connected is a leak. `redis keys`, `pg rows` and `s3 objects` count what
+the orgs of the suite still hold: anything but 0 was not purged.
+
+| benchmark | server retained (MB) | server rss (MB) | worker retained (MB) | worker rss (MB) | load generator retained (MB) | redis used (MB) | redis keys | pg rows | s3 objects |
+|-----------|----------------------|-----------------|----------------------|-----------------|------------------------------|-----------------|------------|---------|------------|
+|      Y0.2 |                 32.5 |           213.8 |                 31.4 |           153.3 |                        134.6 |            2.50 |          0 |       0 |          0 |
+|      Y2.1 |                 33.8 |           222.5 |                 31.5 |           147.8 |                        149.7 |            2.52 |          0 |       0 |          0 |
+|      Y2.2 |                 33.8 |           222.8 |                 31.5 |           147.8 |                        129.5 |            2.52 |          0 |       0 |          0 |
+|      Y2.3 |                 33.9 |           215.6 |                 31.6 |           101.1 |                        129.3 |            2.48 |          0 |       0 |          0 |
+|      Y2.4 |                 32.7 |           1 713 |                 30.1 |           237.4 |                        129.6 |            2.48 |          0 |       0 |          0 |
+|      Y2.5 |                 33.0 |           2 023 |                 30.2 |           327.7 |                        129.6 |            2.48 |          0 |       0 |          0 |
+|      Y2.6 |                 32.5 |           3 662 |                 30.5 |           391.9 |                        169.7 |            2.50 |          0 |       0 |          0 |
+|      Y3.1 |                 32.6 |           1 644 |                 30.6 |           392.3 |                        130.0 |            2.50 |          0 |       0 |          0 |
+|      Y3.2 |                 32.5 |           1 644 |                 30.6 |           392.3 |                        133.0 |            2.50 |          0 |       0 |          0 |
+|      Y3.3 |                 32.5 |           1 638 |                 32.0 |           342.4 |                        130.2 |            2.49 |          0 |       0 |          0 |
+|      Y3.4 |                 32.6 |           1 638 |                 31.9 |           340.8 |                        133.8 |            2.50 |          0 |       0 |          0 |
+|      Y3.5 |                 32.5 |           2 005 |                 31.6 |           328.6 |                        319.4 |            2.50 |          0 |       0 |          0 |
+|      Y4.1 |                 32.6 |           1 692 |                 31.6 |           328.1 |                        163.5 |            2.51 |          0 |       0 |          0 |
+|      Y4.2 |                 32.8 |           1 714 |                 31.6 |           327.8 |                        160.8 |            2.52 |          0 |       0 |          0 |
+|      Y4.3 |                 32.8 |           1 693 |                 31.6 |           327.8 |                        318.0 |            2.51 |          0 |       0 |          0 |
+|      Y4.4 |                 99.4 |           614.0 |                 31.5 |           140.1 |                        199.9 |            2.54 |          0 |       0 |          0 |
+|      Y5.1 |                 32.6 |           219.3 |                 32.6 |           537.2 |                        135.2 |            2.49 |          0 |       0 |          0 |
+|      Y5.2 |                 32.9 |           313.0 |                 30.0 |           535.9 |                        134.8 |            2.47 |          0 |       0 |          0 |
+|      Y5.3 |                 29.6 |           185.4 |                 30.3 |           277.5 |                        134.6 |            2.48 |          0 |       0 |          0 |
+|      Y5.4 |                 32.8 |           257.7 |                 30.5 |           447.4 |                        134.8 |            2.48 |          0 |       0 |          0 |
+|      Y5.5 |                 32.7 |           189.0 |                 30.5 |           271.1 |                        135.0 |            2.49 |          0 |       0 |          0 |
+|      Y6.1 |                 32.4 |           1 520 |                 32.3 |           1 477 |                        136.1 |            2.49 |          0 |       0 |          0 |
+|      Y6.2 |                 32.7 |           1 557 |                 32.2 |           636.1 |                        135.4 |            2.48 |          0 |       0 |          0 |
+|      Y6.3 |                 32.8 |           1 551 |                 32.3 |           1 088 |                        154.2 |            2.49 |          0 |       0 |          0 |
+|      Y6.4 |                 32.9 |           1 556 |                 32.3 |           1 332 |                        329.3 |            2.50 |          0 |       0 |          0 |
+|      Y6.5 |                 94.7 |           1 700 |                 96.5 |           733.0 |                        174.1 |            2.50 |          0 |       0 |          0 |
+|      Y6.6 |                 33.0 |           203.8 |                 30.5 |           1 581 |                        143.2 |            2.48 |          0 |       0 |          0 |
+
 ## Derived constants
 
 The point of the exercise: plug your own workload numbers into the cost model
 from [README.md](./README.md#cost-model) using the constants below, instead of
 running another benchmark.
 
-|                        symbol |                                                    meaning |     value | from |
-|-------------------------------|------------------------------------------------------------|-----------|------|
-|                          t_sv |                 state-vector scan rate, paid once per sync | 53.4 MB/s | Y1.2 |
-|                       t_merge |                          binary merge rate (sync, fan-out) | 22.7 MB/s | Y1.1 |
-|                    t_docmerge |                       document merge rate (compaction, gc) | 11.7 MB/s | Y1.4 |
-|                         k_doc | Y.Doc expansion factor, retained bytes per serialized byte |    11.3 × | Y1.4 |
-|            t_aw (bare cursor) |     awareness merge, per participant state, per subscriber |   3.67 µs | Y1.5 |
-|          t_aw (full presence) |                 the same with a realistic presence payload |   9.34 µs | Y1.5 |
-|                        c_conn |                          server memory per idle connection | 0.0024 MB | Y2.2 |
-|                        c_room |                          server memory per subscribed room | 0.0762 MB | Y2.1 |
-|                        k_sync | peak server memory per concurrent sync, per MB of document |   2.17 MB | Y2.4 |
-|            per-observer relay |         server cpu per update per observer, documents only |  14.35 µs | Y4.1 |
-| per-observer relay + presence |                            the same with awareness enabled | 144.48 µs | Y4.2 |
-|           write amplification |             bytes written to S3 per byte of final document |     1.4 × | Y5.1 |
+|                        symbol |                                                    meaning |      value | from |
+|-------------------------------|------------------------------------------------------------|------------|------|
+|                          t_sv |                 state-vector scan rate, paid once per sync | 138.2 MB/s | Y1.2 |
+|                       t_merge |                          binary merge rate (sync, fan-out) |  66.4 MB/s | Y1.1 |
+|                    t_docmerge |                       document merge rate (compaction, gc) |  23.7 MB/s | Y1.4 |
+|                         k_doc | Y.Doc expansion factor, retained bytes per serialized byte |     11.3 × | Y1.4 |
+|            t_aw (bare cursor) |    awareness encode, per participant state, once per batch |    1.13 µs | Y1.5 |
+|          t_aw (full presence) |                 the same with a realistic presence payload |    0.67 µs | Y1.5 |
+|                        c_conn |                          server memory per idle connection |  0.0003 MB | Y2.2 |
+|                         c_doc |                      server memory per subscribed document |  0.0026 MB | Y2.1 |
+|                        k_sync | peak server memory per concurrent sync, per MB of document |    1.82 MB | Y2.4 |
+|            per-observer relay |         server cpu per update per observer, documents only |    5.33 µs | Y4.1 |
+| per-observer relay + presence |                            the same with awareness enabled |   65.05 µs | Y4.2 |
+|           write amplification |             bytes written to S3 per byte of final document |      1.4 × | Y5.1 |
 
 ```
-server_mem   ≈ B_srv + n_conn·c_conn + n_room·c_room + concurrent_syncs·k_sync·S
+server_mem   ≈ B_srv + n_conn·c_conn + n_doc·c_doc + concurrent_syncs·k_sync·S
 server_cpu/s ≈ Σ_r [ u_r·n_r·(t_merge_small + t_encode) + a_r·n_r·t_aw(n_r) ]
              + j·( t_fetch(S) + t_sv(S) + t_merge(S, n_pending) )
              + (Σ_r u_r)·t_contentids
@@ -499,13 +540,13 @@ column reports the size of that repetition directly.
 |  # |                                    operation |         predicted |                                                                                 finding |   verdict |         evidence |
 |----|----------------------------------------------|-------------------|-----------------------------------------------------------------------------------------|-----------|------------------|
 |  1 |                     Websocket upgrade + auth |                 A |                                                 0.00 MB per connection at the largest N | confirmed |             Y2.2 |
-|  2 |                            Room subscription |                 A |                                                       0.08 MB per room at the largest N | confirmed |     Y2.1 vs Y2.2 |
+|  2 |                        Document subscription |                 A |                                                        0.00 MB per doc at the largest N | confirmed |     Y2.1 vs Y2.2 |
 |  3 |                              Idle connection |                 A |                                                                0.00 MB drift while idle | confirmed |             Y2.3 |
-|  4 |                              Write an update |                 B |                                       cpu per update varies 1.62× across document sizes | confirmed |             Y3.1 |
-|  5 |            Deliver a batch to one subscriber |                 B |                                         per-edit latency varies 6.48× as observers grow |   refuted |             Y4.1 |
-|  6 | Deliver an awareness batch to one subscriber | B, large constant |                                       presence costs 10× a document update per observer | confirmed | Y1.5, Y4.2, Y4.3 |
+|  4 |                              Write an update |                 B |                                       cpu per update varies 2.04× across document sizes |   refuted |             Y3.1 |
+|  5 |            Deliver a batch to one subscriber |                 B |                                         per-edit latency varies 4.92× as observers grow |   refuted |             Y4.1 |
+|  6 | Deliver an awareness batch to one subscriber | B, large constant |                                       presence costs 12× a document update per observer | confirmed | Y1.5, Y4.2, Y4.3 |
 |  7 |                 Fetch the persisted document |                 C |                                                                   2.00 S3 GETs per sync | confirmed |             Y2.6 |
-|  8 |                     Compute the state vector |                 C |                          scan rate varies 1.32× across sizes, so time is linear in size | confirmed |             Y1.2 |
-|  9 |      Merge pending updates into the document |                 C |                                                    merge rate varies 1.18× across sizes | confirmed |       Y1.1, Y2.6 |
-| 10 |    Many clients syncing one document at once |                 D | every concurrent joiner independently costs 2782 ms of server cpu for the same document | confirmed | Y2.4, Y2.5, Y2.6 |
+|  8 |                     Compute the state vector |                 C |                          scan rate varies 1.05× across sizes, so time is linear in size | confirmed |             Y1.2 |
+|  9 |      Merge pending updates into the document |                 C |                                                    merge rate varies 1.13× across sizes | confirmed |       Y1.1, Y2.6 |
+| 10 |    Many clients syncing one document at once |                 D | every concurrent joiner independently costs 1067 ms of server cpu for the same document | confirmed | Y2.4, Y2.5, Y2.6 |
 | 11 |                   Compaction of one document |                 E |                                     1.39 bytes written to S3 per byte the clients wrote | confirmed |       Y5.1, Y5.3 |

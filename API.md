@@ -62,6 +62,15 @@ updates require ydoc `u` and `endpoint.ws` `u`, presence broadcasts awareness `u
 dropped independently — a read-only connection with awareness `u` still broadcasts cursors), and
 presence is only relayed to connections holding awareness `r`.
 
+Presence: the server holds the current awareness state of every client of a document (in Redis,
+for 30 seconds after its last change — the `outdatedTimeout` of `@y/protocols/awareness`). A
+connecting client is sent the clients that are present. Every state is stamped with the `userid`
+of the connection that wrote it (`null` for an anonymous one): `userid` is a reserved top-level
+property of an awareness state, and a client's own value is overwritten. A client can still write
+another client id's state, but that state then carries the writer's `userid`, so nobody can appear
+as another user. A state that is not a JSON object (`setLocalState('online')`, an array) has
+nowhere to hold the `userid` and is replaced by `{ userid }`.
+
 ### Errors
 
 Every yhub error is either **transient** — retry with backoff — or **permanent** — retrying
@@ -80,7 +89,7 @@ when codes are added:
 | `4500`–`4599` | transient yhub errors — `4503` server shutting down (see [`yhub.destroy`](#yhubdestroyopts); exported as `wsCloseDraining`) | yes — another instance behind the load balancer takes the connection |
 | `1009` | permanent error — message too big: the client's sync step 1 carries a state vector of 10% of `server.maxDocSize` or more (see [`createYHub`](#createyhubconfig)) | no — a new connection sends the same state vector; raise `server.maxDocSize` |
 | `1011` | internal error — initial sync, message handling, or stream relay failed | yes |
-| `1013` | try again later — backpressure limit exceeded, `getDocumentPermissions` threw or exceeded the auth plugin's timeout during a re-check (the permission backend is down, not the grant revoked), or the initial sync found the compute queue full (see `computePool.maxQueue` in [`createYHub`](#createyhubconfig)) | yes |
+| `1013` | try again later — backpressure limit exceeded, `getDocumentPermissions` threw or exceeded the auth plugin's timeout during a re-check (the permission backend is down, not the grant revoked), the initial sync found the compute queue full (see `computePool.maxQueue` in [`createYHub`](#createyhubconfig)), or the server fell behind on the document: updates it was notified of are no longer in Redis, or its Redis pub/sub connection was down for longer than `redis.minMessageLifetime`. It does not repair that in place — the client reconnects and syncs again | yes |
 | `1002` `1003` `1008` | other standard permanent codes — yhub never sends them | no |
 | *(none)* | closed without a close frame — the client reports `1006` (`@y/websocket` reports `event = null` to `connection-close` when its own socket timeout closed a dead link) | yes |
 
@@ -175,7 +184,8 @@ Retrieve and update the Yjs document via REST API.
 Every doc-scoped endpoint takes `?branch`. Omitting it addresses `main`; a present-but-empty
 `?branch=` is refused with `400` and `{ code: 'invalid-branch' }` before authentication runs — an
 empty branch is never a meaningful namespace, and serving it would silently split the document
-away from `main`.
+away from `main`. An org name is a nonempty string: a path with an empty `{org}` segment matches
+no route and answers `404`.
 
 #### GET /api/ydoc/v1/{org}/{docid}
 
@@ -189,7 +199,7 @@ history ray refuses with `403` instead of silently downgrading.
   * `gc=true` (default): retrieve the garbage-collected document
   * `gc=false`: retrieve the full document history (non-gc version)
   * `branch="main"` (default): the branch to retrieve
-  * `awareness=true`: also include the document's merged awareness state in the response (default: omitted)
+  * `awareness=true`: also include the document's awareness state — the clients that are present — in the response (default: omitted)
   * Returns `{ doc: Uint8Array, awareness?: Uint8Array }`. `doc` is the encoded Yjs document update. `awareness`, when requested and non-empty, contains the bare awareness update bytes (same format as `encodeAwarenessUpdate(...)` and as the `awareness` field accepted by `PATCH /api/ydoc/v1`) — directly consumable by `applyAwarenessUpdate`. Omitted when the document has no awareness state.
   * A deleted document answers `404 Not Found` with `{ error: 'Not Found', code: 'doc-deleted' }`. The `code` matters: a docid that was never written answers `200` with an empty document, so it is the only way to tell "deleted" from "never existed".
 
@@ -222,7 +232,7 @@ written.
 
 * `PATCH /api/ydoc/v1/{org}/{docid}` body: `{ update?: Uint8Array, awareness?: Uint8Array, customAttributions?: Array<{ k: string, v: string }> }` parameters: `{ branch?: string }`
   * `update`: optional Yjs update. Appended to the document's stream as-is, like an update sent over a socket: content the document already holds keeps its original attribution, and only content the server sees for the first time is attributed to the authenticated user. **Send a delta** — `Y.encodeStateAsUpdate(ydoc, Y.encodeStateVectorFromUpdate(doc))` against the `doc` you fetched — rather than the whole document: a whole-document body is stored, compacted and fanned out to every connected client in full.
-  * `awareness`: optional awareness update bytes — the bare output of `encodeAwarenessUpdate(awareness, clientIds)` from `@y/protocols/awareness` (no `messageAwareness` wire-format prefix). Distributed to connected clients through the same Redis channel the WebSocket path uses.
+  * `awareness`: optional awareness update bytes — the bare output of `encodeAwarenessUpdate(awareness, clientIds)` from `@y/protocols/awareness` (no `messageAwareness` wire-format prefix). Stored and distributed to connected clients like presence sent over a WebSocket: each state is stamped with the caller's `userid` (`null` for an anonymous caller), and a state that redis does not accept — a clock that is not higher than the stored one — changes nothing.
   * `customAttributions`: optional array of key-value pairs to attach as custom attributions to the `update`'s changes. Stored as `insert:<key>` / `delete:<key>` attribution attributes alongside the standard ones. Has no effect when only `awareness` is supplied.
   * `branch="main"` (default): the branch to update
   * At least one of `update` or `awareness` must be present; an empty body returns `400 { code: 'invalid-body' }`.
@@ -474,32 +484,38 @@ per request — there is no per-org check, so the facet alone decides what a cal
 other orgs. A list reads only the listed orgs' entries, so its cost follows the list, not the
 number of orgs.
 
-* `GET /api/updated/v1` parameters: `{ since?: number, limit?: number }`
-  * `since=number`: a learn clock (below), exclusive — orgs the index learned a change of after it (default: `0`, every org the index knows)
-  * `limit=number`: page size, at least `1` (default: `10000`). Soft: a page never splits a millisecond. Keep it large, see **Keep up** below
-  * Returns `{ orgs: Array<{ org: string, t: number }>, next: number }`, in the order the index learned of them. `t` is the org's **last-change clock** — the largest `t` of its documents in [updated documents](#updated-documents). `next` is the cursor for the following page (the last org's learn clock — but never the millisecond the page was read in, see below — or `since` when nothing new was learned). Served as `application/x-lib0any` (json on `Accept: application/json`).
+* `GET /api/updated/v1` parameters: `{ since?: string, limit?: number }`
+  * `since=string`: a learn clock (below), exclusive — orgs the index learned a change of after it (default: `0`, every org the index knows). A plain number of ms is read as `<ms>-0`
+  * `limit=number`: page size, at least `1` (default: `10000`). A page holds at most `limit` orgs. Keep it large, see **Keep up** below
+  * Returns `{ orgs: Array<{ org: string, t: number }>, next: string }`, in the order the index learned of them. `t` is the org's **last-change clock** — the largest `t` of its documents in [updated documents](#updated-documents). `next` is the cursor for the following page (the last org's learn clock — but never one of the millisecond the page was read in, see below — or `since` when nothing new was learned). Served as `application/x-lib0any` (json on `Accept: application/json`).
 
 **Two clocks.** `t` says when the org last changed; `since` and `next` say when this index
-*learned* of it — the redis time (unix ms) at which the org's `t` went up in the index, never
-earlier than `t`. Pass `next` back as `since`, never a `t`. Each process reports the orgs it
-changed in batches, so a change can reach the index after other, newer ones: a cursor over `t`
-would skip it, a cursor over the learn clock cannot — the late change is listed after every page
-that came before it, with its own `t`. The learn clock strictly increases, even when redis's
-clock steps back (a failover, an NTP step): a stamp that would not be later than the latest one is
-raised to the latest + 1 ms. And a stamp below the org's `t` is raised to `t`: after such a step a
-document's stream clock runs ahead of the redis time, and its change shows up in the org-level
-listing only once the clock passed it. So the learn clock can run a little ahead of the redis
-time — a ms in a burst of reports, or as far as a step went until the clock catches up.
+*learned* of it. Pass `next` back as `since`, never a `t`. A learn clock is a string
+`<ms>-<seq>`, like `1764547200000-12`: the redis time (unix ms) at which the org's `t` went up in
+the index, never earlier than `t`, and a counter below 1000 that tells the orgs of one
+millisecond apart. Every org has a learn clock of its own, which is why a page can end after any
+org. Store the cursor as it is and do not compare two of them as strings.
+
+Each process reports the orgs it changed in batches, so a change can reach the index after
+other, newer ones: a cursor over `t` would skip it, a cursor over the learn clock cannot — the
+late change is listed after every page that came before it, with its own `t`. The learn clock
+strictly increases, even when redis's clock steps back (a failover, an NTP step): a stamp that
+would not be later than the latest one comes right after it. And a stamp below the org's `t` is
+raised to `t`: after such a step a document's stream clock runs ahead of the redis time, and its
+change shows up in the org-level listing only once the clock passed it. So the learn clock can
+run a little ahead of the redis time — a ms for every 1000 orgs reported within one, or as far as
+a step went until the clock catches up.
 
 Paging works like the org-level listing: request `since=next` until `next` comes back equal to
-the `since` you sent, then poll again later with that cursor. A page lists every org learned so
-far, but `next` never names the millisecond the page was read in: the orgs learned in that
-millisecond (or, with a learn clock ahead, later) are listed again on the next page, so a change
-you look up in a listed org's documents before it is visible there (that listing ends before the
-current millisecond) is not missed. So a page that lists orgs can return `next` equal to `since`;
-its orgs are listed again when you poll later. An org is listed again whenever its `t`
-goes up — it may be listed more than once, and the cursor never moves past an org without listing
-it (but see **Keep up**). A process that crashes before reporting
+the `since` you sent, then poll again later with that cursor. (`next` is always spelled
+`<ms>-<seq>`, so a `since` given as a plain number takes one more request to come back.) A page
+lists the orgs learned so far, but `next` never names the millisecond the page was read in: the
+orgs learned in that millisecond (or, with a learn clock ahead, later) are listed again on the
+next page, so a change you look up in a listed org's documents before it is visible there (that
+listing ends before the current millisecond) is not missed. So a page that lists orgs can return
+`next` equal to `since`; its orgs are listed again when you poll later. An org is listed again
+whenever its `t` goes up — it may be listed more than once, and the cursor never moves past an
+org without listing it (but see **Keep up**). A process that crashes before reporting
 its batch delays it: the worker reports a document's last change before it trims the document's
 stream, so the org is listed once the document is compacted (about `redis.taskDebounce` later).
 The one exception is a document whose compaction is disabled (`yhub.stream.disableCompaction`), never
@@ -516,7 +532,7 @@ the cost of listing a change up to one interval later.
 
 **Where the data comes from.** Two keys, both keeping every org that changed a document,
 forever: `{prefix}:org_last_change:{orgs}`, a hash of each org's `t`, and `{prefix}:org_updated:{orgs}`, a zset
-with one member `{org}:{t}` per org, scored by its learn clock. One Lua script writes both: it
+with one member `{org}:{t}` per org, scored by its learn clock as the number `ms × 1000 + seq`. One Lua script writes both: it
 raises an org's `t` and swaps the org's member for one with the new `t`, stamped with the current
 redis time — only when its `t` went up, so reporting a change the index already knows lists
 nothing again. Reads are plain redis commands: a page of `orgs: '*'` is one range read of the
@@ -525,9 +541,8 @@ zset, a list reads its orgs' `t` from the hash, then their members. Each process
 one call; a failed call is retried with the next one. The worker reports a document's last change
 before it trims the stream, and `yhub.unsafePersistDoc` right away. Nothing is backfilled from
 postgres: the index starts empty, and an org is listed from its first change after the upgrade
-that introduced this listing — or once the worker compacts one of its documents (any message
-schedules that, awareness included), with that document's last change, which can be older than
-the org's.
+that introduced this listing — or once the worker compacts one of its documents (any stream
+message schedules that), with that document's last change, which can be older than the org's.
 
 ### Versions
 
@@ -1378,13 +1393,16 @@ const yhub = await createYHub(config)
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `redis.url` | `string` | yes | Redis connection URL |
-| `redis.prefix` | `string` | yes | Key prefix for all Redis entries (use a unique value per environment) |
-| `redis.taskDebounce` | `number` | no | Milliseconds before a worker picks up a compaction task. Also the lease timeout after which a task held by a crashed worker is reclaimed — a worker renews the lease of the tasks it is running, so this does not have to exceed the compaction time. Default: 120 000 |
-| `redis.minMessageLifetime` | `number` | no | Minimum time in ms that update messages are kept in Redis streams before compaction. Default: 60 000 |
-| `redis.cacheTtl` | `number` | no | TTL in seconds for cached API responses. Default: 10 |
+| `redis.url` | `string` | yes | Redis connection URL. Redis 7.0 or later, or Valkey 7.2 or later, speaking RESP3. What it names depends on `redis.mode`. Its user, password and database are those of the Redis nodes in every mode |
+| `redis.mode` | `'standalone' \| 'cluster' \| 'sentinel'` | no | `standalone`: `redis.url` names the node. `cluster`: it names one node of a Redis Cluster, from which the others are discovered ([DEPLOYMENT.md](./DEPLOYMENT.md#redis-cluster)). `sentinel`: it names one sentinel, which names the master and the other sentinels ([DEPLOYMENT.md](./DEPLOYMENT.md#redis-sentinel)). Default: `standalone` |
+| `redis.sentinelName` | `string` | with `mode: 'sentinel'` | The name of the master in the sentinels' configuration (`sentinel monitor <name> ...`) |
+| `redis.sentinelOptions` | `object` | no | With `mode: 'sentinel'`: additional options passed to node-redis's `createSentinel` — further sentinels to ask first (`sentinelRootNodes`), the sentinels' own credentials (`sentinelClientOptions`), `nodeAddressMap`, `scanInterval`. YHub pings every sentinel connection once a second and drops one that was silent for 3 seconds (`sentinelClientOptions.pingInterval` and `sentinelClientOptions.socket.socketTimeout`; change them together, see [DEPLOYMENT.md](./DEPLOYMENT.md#redis-sentinel)). `replicaPoolSize` is not fully supported: it makes the client read from replicas, which can be behind the master, and YHub logs a warning when it is set (the known issues are listed there too) |
+| `redis.prefix` | `string` | yes | Key prefix for all Redis entries (use a unique value per environment). Must not contain `{` |
+| `redis.taskDebounce` | `number` | no | Milliseconds before a worker picks up a compaction task. Also the lease timeout: a task held by a crashed worker is claimed by another one within twice this time — a worker renews the lease of the tasks it is running, so this does not have to exceed the compaction time. Default: 120 000 |
+| `redis.minMessageLifetime` | `number` | no | Minimum time in ms that update messages are kept in Redis streams before compaction. A server needs at least 20 000: it holds every gap of its Redis pub/sub connection against this lifetime, and a reconnect alone counts as a gap of up to 10 seconds (two of its 5-second pings). With less, every reconnect closes the server's sockets with `1013`. Default: 60 000 |
+| `redis.cacheTtl` | `number` | no | TTL in seconds for cached API responses. Default: 5 |
 | `redis.orgUpdatedFlushInterval` | `number` | no | Milliseconds between the writes of the orgs a process changed to the [updated orgs](#updated-orgs) index — each process collects them in memory and writes them in one request. A longer interval moves a busy org less often, so a lagging consumer reaches it sooner, but lists a change up to one interval later. Default: 1000 |
-| `redis.clientOptions` | `object` | no | Additional options passed to the node-redis client, e.g. `{ pingInterval: 10000 }`. YHub still controls `url`; `redis.socket` is merged into the final socket config; `clientOptions.scripts` are merged with YHub's Lua scripts. |
+| `redis.clientOptions` | `object` | no | Additional options passed to the node-redis client, e.g. `{ pingInterval: 10000 }`. YHub still controls `url` and `RESP` (always 3); `redis.socket` is merged into the final socket config; `clientOptions.scripts` are merged with YHub's Lua scripts. On a cluster and with sentinels they apply to the client of every Redis node. |
 | `redis.socket` | `object` | no | Custom socket options merged into the Redis client socket config. See [node-redis socket options](https://github.com/redis/node-redis/blob/master/docs/client-configuration.md#socket-options) for available options. |
 | `postgres` | `string` | yes | PostgreSQL connection string |
 | `postgresOptions` | `object` | no | Options passed to the [postgres.js](https://github.com/porsager/postgres#connection-details) client, spread over yhub's `{ connect_timeout: 60 }`. Without a statement timeout, a query stuck on a wedged database holds a rest request or a websocket's initial sync forever — bound it with `connection: { statement_timeout: 30000 }` (milliseconds, a server-side parameter set on every connection; a statement that exceeds it fails with `57014`). It applies to every query, the worker's included, so keep it above the slowest legitimate one. `max` sizes the connection pool per process (default: `10`), `idle_timeout` closes connections idle for that many seconds (default: never). |
@@ -1476,14 +1494,14 @@ called `room` before 0.8.0.
 | `taskComplete` | `{ docRef, duration, error }` | The task finished. Fires from a `finally`, so it also covers trim-only passes and failures: `error` is the `Error` that aborted the task, or `null`. `duration` is milliseconds since the matching `taskStart` `timestamp`. |
 
 Not every `taskStart` is followed by a `docUpdate` — a task on a document whose stream holds
-nothing that changes it (presence only, or content already persisted) takes the trim-only path —
+nothing that changes it (auth checks only, or content already persisted) takes the trim-only path —
 but every `taskStart` is followed by a `taskComplete`.
 
 `docUpdate` receives the same fields as [`yhub.getDoc`](#yhubgetdocdocref-include-opts) with
 `{ gc: true, nongc: true, contentmap: true, contentids: true }`, plus `docRef`: `gcDoc`,
 `nongcDoc`, `contentmap` and `contentids` are populated, `lastPersistedClock` / `lastClock`
 bracket what this compaction is persisting (the row is written at `lastClock`; `streamClock` is
-the stream's last entry, awareness included, and is what gets trimmed), and `tombstone` is set
+the stream's last entry, an auth check included, and is what gets trimmed), and `tombstone` is set
 when the document is soft-deleted. `references` and `awareness` are always `null` — the worker resolves references for
 its own bookkeeping and does not expose them here.
 
@@ -1521,16 +1539,16 @@ yhub.destroy(opts?: { drainMs?: number }): Promise<void>
 | `drainMs` | `number` | `0` | How long to wait for running compaction tasks to finish, and for websocket clients to acknowledge the close. |
 
 1. **Worker**: stops claiming tasks and waits up to `drainMs` for the running ones, renewing their
-   leases meanwhile, so no other worker reclaims a long compaction while it drains.
+   leases meanwhile, so no other worker claims a long compaction while it drains.
 2. **Server** (at the same time as the worker): stops accepting connections, closes every
    websocket with `4503` `'server shutting down'` (exported as `wsCloseDraining`) and waits up to
    `drainMs` for the clients to acknowledge. Whatever is left is then terminated without a close
    frame, and in-flight REST requests are dropped.
-3. Closes the compute pool, both redis clients and the postgres pool. Commands already sent get
+3. Closes the compute pool, the redis connections and the postgres pool. Commands already sent get
    up to 10 seconds to be answered, so the departures of the closing connections still reach
    redis. Then the redis connections are dropped, so a redis that stopped answering can't hold
-   the shutdown. A task still running at this point fails, and another worker reclaims it after
-   `redis.taskDebounce`.
+   the shutdown. A task still running at this point fails, and another worker claims it within
+   twice `redis.taskDebounce`.
 
 `4503` is transient: clients reconnect, and land on another instance behind the load balancer.
 Idempotent: later calls return the first call's promise, whatever their `drainMs`.
@@ -1569,9 +1587,10 @@ yhub.getDoc(
   contentmap: Uint8Array | null,
   contentids: Uint8Array | null,
   references: Array<{ assetId, asset }> | null,
-  awareness: Uint8Array | null,
+  awareness: Uint8Array | null,     // an awareness message with the clients that are present
+  awarenessClock: number | null,    // with `awareness`: the stamp of its last change - where a subscriber resumes
   lastClock: string,         // the last message that changed the document (an update, a prune, its deletion) - what compaction persists at, the listing's `t`
-  streamClock: string,       // the stream's last entry of any kind, presence included - where a subscriber resumes
+  streamClock: string,       // the stream's last entry of any kind, an auth check included - where a subscriber resumes
   lastPersistedClock: string // the clock of the persisted rows
 }>
 ```
@@ -1754,7 +1773,8 @@ history. Erasing the content later is left to a retention task built on
 [`getTombstones`](#yhubgettombstonesorg-filters) — see [Retention](#retention).
 
 A **hard** deletion additionally clears the stream and erases every row and asset immediately, and
-cannot be undone. Compaction never persists a hard-deleted document again — the barrier lives inside
+cannot be undone. The stream then holds only the notice that disconnects the clients, and is
+removed once that notice is older than `redis.minMessageLifetime`, like any other stream. Compaction never persists a hard-deleted document again — the barrier lives inside
 the `INSERT` itself, so it also catches a compaction that was already merging when the deletion
 landed, and `unsafePersistDoc`, which bypasses both stream and API.
 
@@ -1872,8 +1892,8 @@ Behavior:
 
 * The handler's `ydoc` is a snapshot at task start; concurrent edits from other clients during the task are **not** merged back in. The handler's own edits are still distributed live.
 * `author` flows into the standard `insert` / `delete` content attributions, the same way the authenticated user-id does on the WS and REST paths. `customAttributions` entries become `insert:${k}` / `delete:${k}` attributions, matching the `customAttributions` shape accepted by `PATCH /api/ydoc/v1` and the WebSocket query param. `promptBy` is sugar for one such entry and is merged with any explicit `customAttributions`.
-* `displayedAuthor` is pre-seeded into the agent's awareness as `{ user: { name: displayedAuthor } }` so other clients can render the agent (cursor labels, presence panels). It is **never** recorded in the contentmap. The handler can replace or augment it with `awareness.setLocalState(...)`.
-* On success, awareness is cleared after `clearAwareness` seconds (default `0` = immediately; `false` = don't clear). On any error — from the handler or from the underlying stream forwarding — awareness is cleared **immediately** regardless of `clearAwareness`, and the error is re-thrown from the returned promise.
+* `displayedAuthor` is pre-seeded into the agent's awareness as `{ user: { name: displayedAuthor } }` so other clients can render the agent (cursor labels, presence panels). It is **never** recorded in the contentmap. The handler can replace or augment it with `awareness.setLocalState(...)`. Like every presence, the agent's state is stamped with a `userid`: its `author` (`null` without one).
+* On success, awareness is cleared after `clearAwareness` seconds (default `0` = immediately; `false` = don't clear). With `false`, the state stays for 30 seconds — presence that is not renewed expires. On any error — from the handler or from the underlying stream forwarding — awareness is cleared **immediately** regardless of `clearAwareness`, and the error is re-thrown from the returned promise.
 
 **Example**
 

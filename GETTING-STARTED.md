@@ -284,7 +284,7 @@ CMD ["node", "server.js"]
 ```yaml
 services:
   redis:
-    image: redis:7-alpine
+    image: redis:7-alpine # Redis 7.0 or later, or Valkey 7.2 or later
     ports: ["6379:6379"]
 
   postgres:

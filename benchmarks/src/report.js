@@ -104,7 +104,7 @@ export const machineInfo = () => {
   return {
     date: new Date().toISOString().slice(0, 19).replace('T', ' ') + ' UTC',
     freeDisk: freeDiskGiB() == null ? 'unknown' : `${/** @type {number} */ (freeDiskGiB()).toFixed(1)} GiB free`,
-    commit: tryExec('git', ['rev-parse', '--short', 'HEAD']),
+    commit: tryExec('git', ['describe', '--always', '--dirty', '--exclude', '*']),
     yhub: /** @type {{version: string}} */ (JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))).version,
     node: process.version,
     platform: `${os.type()} ${os.release()} ${os.arch()}`,
@@ -126,6 +126,12 @@ export class Reporter {
     this.results = []
     /** @type {{ suite: string, suiteTitle: string, id: string, name: string, note: string|null, warning: string|null, rows: Array<Row> }|null} */
     this.current = null
+    /**
+     * One row per benchmark that used the cluster: what remained after it (`Cluster.leftBehind`).
+     *
+     * @type {Array<Row>}
+     */
+    this.leftBehind = []
     this.machine = machineInfo()
   }
 
@@ -237,6 +243,21 @@ export class Reporter {
       if (r.warning) out.push(`> ⚠ **${r.warning}**`, '')
       out.push(renderTable(r.rows), '')
       if (r.note) out.push(r.note, '')
+    }
+    if (this.leftBehind.length > 0) {
+      out.push(
+        '## Left behind',
+        '',
+        'What remained after each benchmark that used the cluster, once its clients were closed and',
+        'its org was purged. `retained` is the heap and the buffers of the hub processes of a role',
+        'after a forced GC. The processes stay the same from one row to the next unless a benchmark',
+        'asked for another cluster (Y4.4, Y5.2, Y5.4 and Y6.5 do), so a figure that keeps growing',
+        'while nothing is connected is a leak. `redis keys`, `pg rows` and `s3 objects` count what',
+        'the orgs of the suite still hold: anything but 0 was not purged.',
+        '',
+        renderTable(this.leftBehind),
+        ''
+      )
     }
     out.push(derivedSection)
     fs.writeFileSync(outPath, out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n')

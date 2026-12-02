@@ -3,6 +3,7 @@ import * as f from 'lib0/function'
 import * as math from 'lib0/math'
 import * as object from 'lib0/object'
 import * as s from 'lib0/schema'
+import { $org } from './types.js'
 
 /**
  * The permissions framework (see proposals/permissions.md). A permission object describes what a
@@ -149,7 +150,7 @@ export const $orgPermissionsV1 = s.$object({ type: s.$literal('permissions:org:v
  * global updated listing (`GET /updated/v1`) reads it; it implies nothing about org or document
  * permissions.
  */
-const $orgsFacet = s.$union(s.$literal('*'), s.$array(s.$string))
+const $orgsFacet = s.$union(s.$literal('*'), s.$array($org))
 export const $globalPermissionsV1 = s.$object({ type: s.$literal('permissions:global:v1'), orgs: $deniable($orgsFacet).optional, endpoint: $deniable($endpointFacet).optional })
 export const $permissions = s.$union($globalPermissionsV1, $orgPermissionsV1, $branchPermissionsV1, $documentPermissionsV1)
 

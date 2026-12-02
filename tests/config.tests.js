@@ -13,6 +13,23 @@ const baseConf = {
 }
 
 /**
+ * The redis config has one shape per mode: a single node (the default), a cluster, and a master
+ * that sentinels watch - which needs the master's name.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testRedisModes = _tc => {
+  const conf = { ...baseConf, persistence: [] }
+  types.$config.expect(conf)
+  types.$config.expect({ ...conf, redis: { ...conf.redis, mode: 'standalone' } })
+  types.$config.expect({ ...conf, redis: { ...conf.redis, mode: 'cluster' } })
+  types.$config.expect({ ...conf, redis: { ...conf.redis, mode: 'sentinel', sentinelName: 'mymaster' } })
+  types.$config.expect({ ...conf, redis: { ...conf.redis, mode: 'sentinel', sentinelName: 'mymaster', sentinelOptions: { sentinelRootNodes: [{ host: 's2', port: 26379 }], sentinelClientOptions: { password: 'secret' } } } })
+  t.fails(() => types.$config.expect(/** @type {any} */ ({ ...conf, redis: { ...conf.redis, mode: 'sentinel' } })))
+  t.fails(() => types.$config.expect(/** @type {any} */ ({ ...conf, redis: { ...conf.redis, mode: 'replicated' } })))
+}
+
+/**
  * `createYHub` calls every plugin's `init` as `p.init?.(yhub)`, so a plugin that only retrieves
  * is a legitimate plugin. The schema used to require `init` and rejected it at startup.
  *

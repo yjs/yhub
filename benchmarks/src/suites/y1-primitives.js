@@ -3,11 +3,12 @@ import * as Y from '@y/y'
 import * as promise from 'lib0/promise'
 import { mergeUpdates } from '../../../src/y-utils.js'
 import { createComputePool } from '../../../src/compute.js'
-import { mergeAwarenessUpdates } from '../../../src/protocol.js'
+import { encodeAwarenessMessage } from '../../../src/protocol.js'
+import { encodeAwarenessUpdate } from '../../../src/redis/awareness.js'
 import config from './../config.js'
 import { getFixture, makeCellUpdates, sizeLabel } from '../fixtures.js'
 import { timeIt, timeItAsync, measureRetainedHeap } from '../measure.js'
-import { awarenessUpdate, awarenessStates } from '../client.js'
+import { awarenessStates } from '../client.js'
 
 /**
  * Y1: primitive costs. No network, no databases, seconds to run.
@@ -162,26 +163,24 @@ export default {
     },
     {
       id: 'Y1.5',
-      name: 'Merge a batch of N awareness updates',
+      name: 'Encode a batch of N awareness states',
       /** @param {{ report: import('../report.js').Reporter }} ctx */
       run: async ({ report }) => {
         for (const stateName of /** @type {Array<'small'|'large'>} */ (['small', 'large'])) {
-          const state = awarenessStates[stateName]
+          const state = JSON.stringify(awarenessStates[stateName])
           for (const n of config.scale.observers) {
-            const updates = Array.from({ length: n }, (_, i) => awarenessUpdate(i + 1, 1, state))
-            const bytes = updates.reduce((a, u) => a + u.byteLength, 0)
-            const time = timeIt(() => mergeAwarenessUpdates(updates))
+            const entries = Array.from({ length: n }, (_, i) => ({ clientid: i + 1, clock: 1, state, stamp: i + 1 }))
+            const time = timeIt(() => encodeAwarenessMessage(encodeAwarenessUpdate(entries)))
             report.row({
               state: stateName,
               N: n,
-              'input (KB)': bytes / 1024,
+              'input (KB)': (state.length * n) / 1024,
               'time (ms)': time,
-              'µs per state': (time * 1000) / n,
-              'server total for N subscribers (ms)': time * n
+              'µs per state': (time * 1000) / n
             })
           }
         }
-        report.note('This runs **once per subscriber per batch** (`src/server.js:636`), where a document update is a memcpy. Cost is dominated by a `JSON.parse` of every participant state and a `JSON.stringify` of every state of the merged result (`@y/protocols/src/awareness.js`), plus a throwaway `Awareness` + `Y.Doc` per call (`src/protocol.js:25`) — which is why `µs per state` is so high at N=1 and falls as the fixed cost is amortised. The last column is the number that matters: N participants present in a document means N states to merge **and** N subscribers to merge them for, so one presence tick costs the server `time × N` on a single thread.')
+        report.note('This runs **once per batch**: subscribers at the same cursor are handed the same entries and share the frame (`batchFrame` in `src/server.js`). The states are stored as json in redis and are copied into the frame, never parsed (`encodeAwarenessUpdate` in `src/redis/awareness.js`). Before awareness left the document stream, a merge of the batch ran once per subscriber and parsed every state.')
       }
     },
     {

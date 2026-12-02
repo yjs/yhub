@@ -11,9 +11,23 @@ import * as object from 'lib0/object'
  * Describe how to retrieve any asset.
  */
 
+/**
+ * An org name: a nonempty string. Every key of an org carries the redis cluster hash tag
+ * `{<org>}`, and `{}` is no hash tag - the keys of an org named `''` would fall into different
+ * slots. Every schema that carries an org name parses it with this one. A route needs no check:
+ * a path with an empty `{org}` segment matches none.
+ */
+export const $org = /** @type {s.Schema<string>} */ (s.$custom(o => s.$string.check(o) && o !== ''))
+
+/**
+ * A learn clock, the cursor of the global updated listing (see `redis/global.js`): `<ms>-<seq>`
+ * with `seq` below 1000, or a plain `<ms>`, which is read as `<ms>-0`.
+ */
+export const $learnClock = /** @type {s.Schema<string>} */ (s.$custom(o => s.$string.check(o) && /^\d+(-\d{1,3})?$/.test(o)))
+
 export const $ydocAssetId = s.$({
   type: s.$literal('id:ydoc:v1'),
-  org: s.$string,
+  org: $org,
   docid: s.$string,
   branch: s.$string,
   t: s.$string,
@@ -22,7 +36,7 @@ export const $ydocAssetId = s.$({
 
 export const $contentMapAssetId = s.$({
   type: s.$literal('id:contentmap:v1'),
-  org: s.$string,
+  org: $org,
   docid: s.$string,
   branch: s.$string,
   t: s.$string
@@ -30,7 +44,7 @@ export const $contentMapAssetId = s.$({
 
 export const $contentidsAssetId = s.$({
   type: s.$literal('id:contentids:v1'),
-  org: s.$string,
+  org: $org,
   docid: s.$string,
   branch: s.$string,
   t: s.$string
@@ -124,11 +138,6 @@ export const $updateMessage = s.$({
   contentmap: s.$uint8Array
 })
 
-export const $awarenessMessage = s.$({
-  type: s.$literal('awareness:v1'),
-  update: s.$uint8Array
-})
-
 /**
  * Directive to permanently prune churned history. `prune` is an `IdSet` (serialized with
  * `Y.encodeIdSet`) of content that was inserted and later deleted; it is garbage-collected
@@ -161,26 +170,37 @@ export const $tombstoneMessage = s.$({
 })
 
 /**
- * A Message contains information w want to distribute to clients. They are usually put on the
- * distribution stream.
+ * A message of a document stream. The stream carries what must be replayable: the content of the
+ * document (see `isContentMessage`) and the auth checks. Awareness is not on it - redis holds its
+ * current state instead (see `redis/awareness.js`).
  */
-export const $message = s.$union($updateMessage, $awarenessMessage, $pruneMessage, $authCheckMessage, $tombstoneMessage)
+export const $message = s.$union($updateMessage, $pruneMessage, $authCheckMessage, $tombstoneMessage)
 
 /**
  * @typedef {s.Unwrap<typeof $message>} Message
  */
 
 /**
+ * What a write publishes on the notify channel of its document: the clock it wrote. A stream
+ * clock is the id of a stream entry, an awareness clock is a stamp (see `redis/awareness.js`).
+ * Built in lua.
+ */
+export const $notification = s.$union(
+  s.$object({ type: s.$literal('stream:v1'), clock: s.$string }),
+  s.$object({ type: s.$literal('awareness:v1'), clock: s.$string })
+)
+
+/**
  * Whether a message of this type changes what a reader of the document gets: an update (content),
- * a prune (history) or the document's deletion. The others - presence and auth checks - are
- * transient: they matter while they are live and leave no trace in the document. The clock a
- * document is persisted at and the updated-documents index count exactly these.
+ * a prune (history) or the document's deletion. An auth check is transient: it matters while it
+ * is live and leaves no trace in the document. The clock a document is persisted at and the
+ * updated-documents index count exactly the content messages.
  *
  * @param {Message['type']} type
  */
 export const isContentMessage = type => type === 'ydoc:update:v1' || type === 'prune:v1' || type === 'ydoc:tombstone:v1'
 
-export const $docRef = s.$object({ org: s.$string, docid: s.$string, branch: s.$string })
+export const $docRef = s.$object({ org: $org, docid: s.$string, branch: s.$string })
 
 /**
  * @typedef {s.Unwrap<typeof $docRef>} DocRef
@@ -273,11 +293,7 @@ export class DocDeletedError extends Error {
 
 export const $compactTask = s.$({
   type: s.$literal('compact'),
-  docRef: {
-    org: s.$string,
-    docid: s.$string,
-    branch: s.$string
-  }
+  docRef: $docRef
 })
 
 export const $task = $compactTask
@@ -307,6 +323,7 @@ export const $task = $compactTask
  *   references: IfHasConf<Include, 'references', Array<{ assetId: AssetId, asset: Asset|null }>>,
  *   contentids: IfHasConf<Include, 'contentids', Uint8Array<ArrayBuffer>>,
  *   awareness: IfHasConf<Include, 'awareness', Uint8Array<ArrayBuffer>>,
+ *   awarenessClock: IfHasConf<Include, 'awareness', number>,
  *   authChecks: Array<s.Unwrap<typeof $authCheckMessage>>
  * }, 1>} DocTable
  */
@@ -606,41 +623,105 @@ export const $cors = s.$object({
  * @typedef {s.Unwrap<typeof $cors>} CorsConfig
  */
 
-export const $config = s.$object({
-  redis: s.$object({
-    url: s.$string,
-    prefix: s.$string,
+/**
+ * What the redis config of every mode holds.
+ */
+const redisShared = {
+  /**
+   * Where yhub connects first. What it names depends on `mode`: the node, one node of the
+   * cluster, or one sentinel. Its user, password and database are those of the redis nodes in
+   * every mode, and `rediss:` turns on TLS for every connection.
+   */
+  url: s.$string,
+  /**
+   * Prepended to every redis key. Must not contain `{`: the keys carry a redis cluster hash tag.
+   */
+  prefix: s.$string,
+  /**
+   * After this timeout, a worker will pick up a task and clean up a stream. (default: 120 seconds)
+   */
+  taskDebounce: s.$number.optional,
+  /**
+   * Minimum lifetime of y* update messages in redis streams. A server needs at least 20
+   * seconds: it holds every gap of its pub/sub connection against this lifetime, and a
+   * reconnect alone can take 10 seconds to be confirmed. (default: 60 seconds)
+   */
+  minMessageLifetime: s.$number.optional,
+  /**
+   * TTL for cached API responses in seconds. (default: 5 seconds)
+   */
+  cacheTtl: s.$number.optional,
+  /**
+   * Ms between flushes of the orgs this process changed to the global `{prefix}:org_updated:{orgs}`
+   * index (`GET /api/updated/v1`). An org moves at most once per interval and process, so a
+   * longer one gives a lagging consumer more time to reach it. (default: 1000)
+   */
+  orgUpdatedFlushInterval: s.$number.optional,
+  /**
+   * Additional options passed to the Redis client - on a cluster and with sentinels, to the
+   * client of every redis node. Merged before YHub's required url, RESP3 and socket defaults.
+   * Custom scripts are merged with YHub scripts.
+   * @type {s.$Optional<s.Schema<Omit<import('@redis/client').RedisClientOptions, 'url' | 'RESP'>>>}
+   */
+  clientOptions: /** @type {s.$Optional<s.Schema<Omit<import('@redis/client').RedisClientOptions, 'url' | 'RESP'>>>} */ (s.$any.optional),
+  /**
+   * Custom socket options passed to the Redis client (e.g. `{ tls: true, rejectUnauthorized: false, ca: '...' }`).
+   * Merged into the default socket config (which sets connectTimeout and reconnectStrategy).
+   * @type {s.$Optional<s.Schema<import('@redis/client').RedisClientOptions['socket']>>}
+   */
+  socket: /** @type {s.$Optional<s.Schema<import('@redis/client').RedisClientOptions['socket']>>} */ (s.$any.optional)
+}
+
+/**
+ * The redis config, one shape per `mode`. See DEPLOYMENT.md.
+ */
+export const $redisConfig = s.$union(
+  s.$object({
+    ...redisShared,
     /**
-     * After this timeout, a worker will pick up a task and clean up a stream. (default: 60 seconds)
+     * A single node, which `url` names. (the default)
      */
-    taskDebounce: s.$number.optional,
-    /**
-     * Minimum lifetime of y* update messages in redis streams. (default: 60 seconds)
-     */
-    minMessageLifetime: s.$number.optional,
-    /**
-     * TTL for cached API responses in seconds. (default: 5 seconds)
-     */
-    cacheTtl: s.$number.optional,
-    /**
-     * Ms between flushes of the orgs this process changed to the global `{prefix}:org_updated:{orgs}`
-     * index (`GET /api/updated/v1`). An org moves at most once per interval and process, so a
-     * longer one gives a lagging consumer more time to reach it. (default: 1000)
-     */
-    orgUpdatedFlushInterval: s.$number.optional,
-    /**
-     * Additional options passed to the Redis client.
-     * Merged before YHub's required url and socket defaults. Custom scripts are merged with YHub scripts.
-     * @type {s.$Optional<s.Schema<Omit<import('@redis/client').RedisClientOptions, 'url'>>>}
-     */
-    clientOptions: /** @type {s.$Optional<s.Schema<Omit<import('@redis/client').RedisClientOptions, 'url'>>>} */ (s.$any.optional),
-    /**
-     * Custom socket options passed to the Redis client (e.g. `{ tls: true, rejectUnauthorized: false, ca: '...' }`).
-     * Merged into the default socket config (which sets connectTimeout and reconnectStrategy).
-     * @type {s.$Optional<s.Schema<import('@redis/client').RedisClientOptions['socket']>>}
-     */
-    socket: /** @type {s.$Optional<s.Schema<import('@redis/client').RedisClientOptions['socket']>>} */ (s.$any.optional)
+    mode: s.$literal('standalone').optional
   }),
+  s.$object({
+    ...redisShared,
+    /**
+     * A redis cluster. `url` names one of its nodes, from which the client discovers the others.
+     */
+    mode: s.$literal('cluster')
+  }),
+  s.$object({
+    ...redisShared,
+    /**
+     * A master that sentinels watch. `url` names one sentinel, from which the client learns the
+     * master and the other sentinels.
+     */
+    mode: s.$literal('sentinel'),
+    /**
+     * The name of the master in the sentinels' configuration (`sentinel monitor <name> ...`).
+     */
+    sentinelName: s.$string,
+    /**
+     * Additional options passed to node-redis's `createSentinel`: further sentinels to ask first
+     * (`sentinelRootNodes`), the sentinels' own credentials (`sentinelClientOptions`),
+     * `nodeAddressMap`, `scanInterval`.
+     *
+     * yhub pings every sentinel connection once a second and drops one that was silent for 3
+     * seconds, so that the client asks another sentinel. `sentinelClientOptions.pingInterval`
+     * and `sentinelClientOptions.socket.socketTimeout` change the two. Change them together:
+     * without the ping, the timeout closes a connection that is only idle.
+     *
+     * `replicaPoolSize` is not fully supported, and yhub logs a warning when it is set:
+     * node-redis then sends plain reads to the replicas, which can be behind what the master
+     * just announced (DEPLOYMENT.md, "Redis Sentinel").
+     * @type {s.$Optional<s.Schema<Partial<Omit<import('@redis/client').RedisSentinelOptions, 'name' | 'nodeClientOptions' | 'scripts' | 'RESP'>>>>}
+     */
+    sentinelOptions: /** @type {s.$Optional<s.Schema<Partial<Omit<import('@redis/client').RedisSentinelOptions, 'name' | 'nodeClientOptions' | 'scripts' | 'RESP'>>>>} */ (s.$any.optional)
+  })
+)
+
+export const $config = s.$object({
+  redis: $redisConfig,
   postgres: s.$string,
   /**
    * Options passed to the postgres.js client, spread over yhub's `{ connect_timeout: 60 }` - e.g.

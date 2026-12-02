@@ -1,7 +1,7 @@
 import * as Y from '@y/y'
 import * as awarenessProtocol from '@y/protocols/awareness'
 import * as promise from 'lib0/promise'
-import * as protocol from './protocol.js'
+import { writeAwareness, removeAwareness } from './redis/awareness.js'
 import { createContentMap } from './y-utils.js'
 import { DocDeletedError } from './types.js'
 import { logger } from './logger.js'
@@ -93,8 +93,8 @@ export const agentTask = async (
   const onAwareness = ({ added, updated, removed }) => {
     const clients = added.concat(updated, removed)
     if (clients.length === 0) return
-    const update = /** @type {Uint8Array<ArrayBuffer>} */ (awarenessProtocol.encodeAwarenessUpdate(awareness, clients))
-    yhub.stream.addMessage(docRef, { type: 'awareness:v1', update })
+    // stamped with the author, like a connection's presence with its userid
+    writeAwareness(yhub.stream, docRef, awarenessProtocol.encodeAwarenessUpdate(awareness, clients), author ?? null)
       .catch(err => captureErr(err, 'failed to forward agent awareness update'))
   }
 
@@ -123,10 +123,8 @@ export const agentTask = async (
   if (!skipClear) {
     const delayMs = pendingError != null ? 0 : /** @type {number} */ (clearAwareness) * 1000
     if (delayMs > 0) await promise.wait(delayMs)
-    const meta = awareness.meta.get(awareness.clientID)
-    const disconnect = protocol.encodeAwarenessUserDisconnected(awareness.clientID, meta?.clock ?? 0)
     try {
-      await yhub.stream.addMessage(docRef, { type: 'awareness:v1', update: disconnect })
+      await removeAwareness(yhub.stream, docRef, awareness.clientID)
     } catch (err) {
       captureErr(err, 'failed to clear agent awareness')
     }

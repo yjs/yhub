@@ -10,8 +10,10 @@ import * as buffer from 'lib0/buffer'
 import * as number from 'lib0/number'
 import { S3PersistenceV1 } from '@y/hub/plugins/s3'
 import postgres from 'postgres'
+import { createClient } from 'redis'
 import * as object from 'lib0/object'
-import { encodeRoomName } from '../src/stream.js'
+import * as keys from '../src/redis/keys.js'
+import { group as taskGroup } from '../src/redis/org-tasks.js'
 import { createBranchPermissions, createOrgPermissions, createGlobalPermissions } from '../src/permissions.js'
 import * as protocol from '../src/protocol.js'
 
@@ -25,6 +27,27 @@ for (const table of ['yhub_ydoc_v1', 'yhub_ydoc_tombstones_v1', 'yhub_ydoc_versi
 }
 
 const yhubPort = number.parseInt(env.getConf('test-port') || '4424')
+
+/**
+ * The redis mode the suite runs against: a single node, a redis cluster (`npm run test:cluster`),
+ * or a master that sentinels watch (`npm run test:sentinel`).
+ *
+ * @type {'standalone'|'cluster'|'sentinel'}
+ */
+export const mode = env.getConf('test-cluster') === 'true' ? 'cluster' : (env.getConf('test-sentinel') === 'true' ? 'sentinel' : 'standalone')
+
+/**
+ * The redis the suite runs against: `REDIS`, or what `npm run dev:up -- --cluster` and
+ * `-- --sentinel` start - a node of the cluster, a sentinel.
+ */
+export const redisUrl = mode === 'cluster' ? env.ensureConf('redis-cluster-url') : (mode === 'sentinel' ? env.ensureConf('redis-sentinel-url') : env.ensureConf('redis'))
+
+/**
+ * The name of the master in the configuration of the suite's sentinels (see compose.yaml), and
+ * the password they ask for - the one in `redisUrl` is that of the redis nodes.
+ */
+export const sentinelName = 'yhub'
+const sentinelPassword = mode === 'sentinel' ? env.ensureConf('redis-sentinel-password') : undefined
 
 /**
  * Port for an additional test hub. Every test that spins up its own hub must use a distinct
@@ -169,7 +192,8 @@ const globalGrant = createGlobalPermissions({ endpoint: { '*': 'crud' } })
 
 export const yhub = await createYHub({
   redis: {
-    url: env.ensureConf('redis'),
+    url: redisUrl,
+    ...(mode === 'sentinel' ? { mode, sentinelName, sentinelOptions: { sentinelClientOptions: { password: sentinelPassword } } } : { mode }),
     prefix: 'yhub:testing',
     taskDebounce: 1000,
     minMessageLifetime: 3000
@@ -209,37 +233,170 @@ export const yhub = await createYHub({
   }
 })
 
-{
-  const redis = yhub.stream.redis
-  const redisKeys = await redis.keys(`${yhub.stream.prefix}:room:*`)
-  if (redisKeys.length > 0) {
-    await redis.del(redisKeys)
-  }
-  const qKeys = await redis.keys(`${yhub.stream.prefix}:quarantine_room:*`)
-  if (qKeys.length > 0) {
-    await redis.del(qKeys)
-  }
-  // the streams above were deleted without their trim script, so their index members stay behind
-  const updatedKeys = await redis.keys(`${yhub.stream.prefix}:doc_updated:*`)
-  if (updatedKeys.length > 0) {
-    await redis.del(updatedKeys)
-  }
-  await redis.del(yhub.stream.compactionDisabledSetName)
+// The probes below are how the tests look at redis: they are the only code in tests/ that spells
+// a key of the task queue or of a document stream.
+
+/**
+ * Send a command to every redis node - the one node, every primary of the cluster, or the master
+ * the sentinels name.
+ *
+ * @param {Array<string>} args
+ * @return {Promise<Array<any>>}
+ */
+export const sendToEveryNode = async args => mode === 'sentinel'
+  // the sentinel client's `sendCommand` first takes whether the command only reads
+  ? [await /** @type {any} */ (yhub.stream.redis).sendCommand(false, args)]
+  : promise.all((await yhub.stream.instance.primaries()).map(node => node.client.sendCommand(args)))
+
+/**
+ * Send a command to the sentinel that `redisUrl` names (`npm run test:sentinel`).
+ *
+ * @param {Array<string>} args
+ * @return {Promise<any>}
+ */
+export const sendToSentinel = async args => {
+  const { hostname, port } = new URL(redisUrl)
+  const client = createClient({ socket: { host: hostname, port: number.parseInt(port) }, password: sentinelPassword })
   try {
-    await redis.multi()
-      .xGroupDestroy(yhub.stream.workerStreamName, yhub.stream.workerGroupName)
-      .xTrim(yhub.stream.workerStreamName, 'MAXLEN', 0)
-      .xGroupCreate(yhub.stream.workerStreamName, yhub.stream.workerGroupName, '0', { MKSTREAM: true })
-      .exec()
-  } catch (_) {}
+    await client.connect()
+    return await client.sendCommand(args)
+  } finally {
+    client.destroy()
+  }
 }
+
+/**
+ * Delete every key that matches `pattern`, one key per call.
+ *
+ * @param {string} pattern
+ */
+export const deleteKeys = async pattern => {
+  const redis = yhub.stream.redis
+  for await (const keys of redis.scanIterator({ MATCH: pattern, COUNT: 1000 })) {
+    await promise.all(keys.map(key => redis.del(key)))
+  }
+}
+
+/**
+ * The redis key of `docRef`'s stream.
+ *
+ * @param {import('../src/types.js').DocRef} docRef
+ * @param {import('../src/index.js').YHub} [hub]
+ */
+export const streamKey = (docRef, hub = yhub) => keys.encodeDocKey(docRef, hub.stream.prefix)
+
+/**
+ * The redis key of the quarantined stream `qid` of `docRef`.
+ *
+ * @param {import('../src/types.js').DocRef} docRef
+ * @param {string} qid
+ * @param {import('../src/index.js').YHub} [hub]
+ */
+export const quarantineKey = (docRef, qid, hub = yhub) => keys.encodeQuarantineKey(docRef, hub.stream.prefix, qid)
+
+/**
+ * The raw entries of `docRef`'s stream.
+ *
+ * @param {import('../src/types.js').DocRef} docRef
+ * @param {import('../src/index.js').YHub} [hub]
+ */
+export const streamEntries = async (docRef, hub = yhub) => (await yhub.stream.redis.xRange(streamKey(docRef, hub), '-', '+')) ?? []
+
+/**
+ * The entries of the task queue of `org`.
+ *
+ * @param {string} [org]
+ * @param {import('../src/index.js').YHub} [hub]
+ */
+export const taskEntries = async (org = defaultOrg, hub = yhub) => (await yhub.stream.redis.xRange(keys.encodeTaskKey(org, hub.stream.prefix), '-', '+')) ?? []
+
+/**
+ * The id of the compact task of `docRef`, if it has one.
+ *
+ * @param {import('../src/types.js').DocRef} docRef
+ * @param {import('../src/index.js').YHub} [hub]
+ * @return {Promise<string|undefined>}
+ */
+export const findTask = async (docRef, hub = yhub) => (await taskEntries(docRef.org, hub)).find(e => e.message.compact === keys.encodeDocMember(docRef))?.id
+
+/**
+ * The pending entries of the task queue of `org`: who holds each task, and for how long. None
+ * while the queue does not exist.
+ *
+ * @param {string} [org]
+ * @param {import('../src/index.js').YHub} [hub]
+ */
+export const pendingTasks = async (org = defaultOrg, hub = yhub) => {
+  const taskKey = keys.encodeTaskKey(org, hub.stream.prefix)
+  return await yhub.stream.redis.exists(taskKey) === 1 ? yhub.stream.redis.xPendingRange(taskKey, taskGroup, '-', '+', 100) : []
+}
+
+/**
+ * Append a raw entry to the task queue of `org` and park it like a task: XADD only appends, the
+ * XREADGROUP of the consumer `pending` is what puts an entry in the pending list - the only thing
+ * a worker looks at. This is what the write script does for a real task.
+ *
+ * @param {{ [field: string]: string }} message
+ * @param {string} [org]
+ * @param {import('../src/index.js').YHub} [hub]
+ */
+export const parkTask = async (message, org = defaultOrg, hub = yhub) => {
+  const redis = yhub.stream.redis
+  const taskKey = keys.encodeTaskKey(org, hub.stream.prefix)
+  // BUSYGROUP: the queue and its group exist
+  await redis.xGroupCreate(taskKey, taskGroup, '0', { MKSTREAM: true }).catch(() => {})
+  await redis.xAdd(taskKey, '*', message)
+  await redis.xReadGroup(taskGroup, 'pending', { key: taskKey, id: '>' }, { COUNT: 1 })
+}
+
+/**
+ * A stream message that changes nothing: an auth check that matches no connection. Tests seed a
+ * stream and its compact task with it.
+ *
+ * @type {import('../src/types.js').Message}
+ */
+export const nopMessage = { type: 'auth:check:v1', users: [], forceDisconnect: false }
+
+/**
+ * An update message that inserts `content` into the text of a fresh document.
+ *
+ * @param {string} content
+ * @return {import('../src/types.js').Message}
+ */
+export const createUpdateMessage = content => {
+  const ydoc = new Y.Doc()
+  ydoc.get('text').insert(0, content)
+  const update = Y.encodeStateAsUpdate(ydoc)
+  const contentmap = Y.encodeContentMap(Y.createContentMapFromContentIds(
+    Y.createContentIdsFromUpdate(update),
+    [Y.createContentAttribute('insert', 'tester')],
+    [Y.createContentAttribute('delete', 'tester')]
+  ))
+  return { type: 'ydoc:update:v1', update, contentmap }
+}
+
+// Start without documents and tasks. The streams are deleted without their trim script, so their
+// index members go too. The org indexes stay: they keep the orgs of earlier runs.
+for (const kind of ['doc', 'quarantine', 'doc_updated', 'task', 'compaction_disabled']) {
+  await deleteKeys(`${yhub.stream.prefix}:${kind}:{*`)
+}
+await yhub.stream.redis.del(yhub.stream.nextTaskKey)
+
+/**
+ * The streams of the suite live for 3 seconds, so that a test does not wait long for a trim. A
+ * server needs 20, four of its ping intervals (see `Stream.pingInterval`). So the hubs of the
+ * suite ping more often instead: a hub reads the interval when it opens its first subscription.
+ */
+export const pingInterval = 750
+yhub.stream.pingInterval = pingInterval
 
 /**
  * @param {Partial<import('../src/types.js').YHubConfig>} conf
  */
-export const createTestHub = (conf) => {
-  const testConf = object.assign({}, yhub.conf, { server: null, worker: null }, conf)
-  return createYHub(testConf)
+export const createTestHub = async conf => {
+  const hub = await createYHub(object.assign({}, yhub.conf, { server: null, worker: null }, conf))
+  hub.stream.pingInterval = pingInterval
+  return hub
 }
 
 /**
@@ -328,7 +485,7 @@ export const createTestCase = async tc => {
   return {
     // this must match with the default values in createWsClient
     defaultDocRef,
-    defaultStream: encodeRoomName(defaultDocRef, yhub.stream.prefix),
+    defaultStream: streamKey(defaultDocRef),
     yhub,
     org: defaultOrg,
     /**
@@ -383,6 +540,5 @@ export const waitTasksProcessed = async yhub => {
   // could otherwise be served the stale pre-mutation result within `cacheTtl` (e.g. testPruneHistory).
   // Tests treat "all tasks processed" as "fully consistent view", so evict here rather than disable the
   // cache (which would only be an EX:0 error) in production config.
-  const cacheKeys = await yhub.stream.redis.keys(`${yhub.stream.prefix}:cache:*`)
-  if (cacheKeys.length > 0) await yhub.stream.redis.del(cacheKeys)
+  await deleteKeys(`${yhub.stream.prefix}:cache:*`)
 }

@@ -3,7 +3,8 @@
 > software!**
 
 y/hub is an alternative backend for y-websocket. It only requires a redis
-instance (6.2 or later, or Valkey) and a storage provider (S3 or Postgres-compatible).
+instance (Redis 7.0 or later, or Valkey 7.2 or later; a single node or a cluster)
+and a storage provider (S3 or Postgres-compatible).
 
 * **Memory efficient:** The server doesn't maintain a Y.Doc in-memory. It
 streams updates through redis. The Yjs document is only loaded to memory for the
@@ -76,8 +77,9 @@ extracting data from the redis cache to a persistent database like S3 or
 Postgres. Once the data is persisted, the worker component cleans up stale data
 in redis. You can start as many worker components as you need. It is recommended
 to run at least one worker, so that the data is eventually persisted. The worker
-components coordinate which document needs to be persisted using a separate
-worker-queue (see `y:worker` stream in redis).
+components coordinate which document needs to be persisted through one task
+queue per org (`{prefix}:task:{<org>}`) and an index of the orgs that have tasks
+(`{prefix}:next_task_id:{orgs}`).
 
 Authorization runs in-process: you pass an auth plugin (built by
 `createAuthPlugin` from your functions) as `auth` to the configuration, and
@@ -96,9 +98,17 @@ and durability.
 ### Real-time Layer (Redis)
 
 When a client sends an update:
-1. The update is published to a Redis stream (`{prefix}:room:{org}:{docid}:{branch}`)
-2. All connected clients receive the update immediately via pub/sub
+1. The update is appended to the document's Redis stream (`{prefix}:doc:{<org>}:{docid}:{branch}`)
+2. The same call publishes the stream id on the document's channel. Every server that has the
+   document open pulls the stream up to that id and sends the update to its clients
 3. A task is queued for the worker to persist the update
+
+Presence (awareness) is not on that stream. Redis holds its current state per document, and each
+state is stamped with the `userid` of the connection that wrote it.
+
+Every key of an org carries the Redis Cluster hash tag `{<org>}` (the braces are part of the key),
+so y/hub runs on a single node and on a cluster alike. See
+[DEPLOYMENT.md](./DEPLOYMENT.md#redis-cluster).
 
 ### Persistence Layer (PostgreSQL + S3)
 
@@ -187,6 +197,8 @@ connection details for a dev environment that is unique to your checkout (see
 # Redis connection
 REDIS=redis://localhost:6379
 REDIS_PREFIX=yhub                 # Prefix for all Redis keys
+# REDIS_MODE=cluster              # REDIS names one node of a Redis Cluster
+# REDIS_MODE=sentinel             # REDIS names one sentinel, with REDIS_SENTINEL_NAME=<master name>
 
 # S3 storage (any S3-compatible store)
 S3_ENDPOINT=localhost
@@ -220,7 +232,7 @@ TEST_PORT=4424
 LOG_LEVEL=info
 
 # Expert settings
-REDIS_MIN_MESSAGE_LIFETIME=60000  # Minimum message lifetime in Redis (ms)
+REDIS_MIN_MESSAGE_LIFETIME=60000  # Minimum message lifetime in Redis (ms), at least 20000
 REDIS_TASK_DEBOUNCE=10000         # Worker task debounce time (ms)
 ```
 
@@ -404,15 +416,26 @@ npm run start:worker
 y/hub is designed for horizontal scaling:
 
 1. **Multiple Server Instances**: Run multiple server instances behind a load
-   balancer. Redis pub/sub ensures all instances receive updates.
+   balancer. Every write announces itself on the document's Redis pub/sub
+   channel, and each instance pulls what was announced. An instance that fell
+   behind closes the document's sockets with 1013, and the clients sync again.
 
-2. **Multiple Workers**: Run multiple worker instances. Redis consumer groups
-   hand each task to one worker at a time, and a worker renews the lease of the
-   tasks it is running so that a long compaction is not picked up twice. A task
-   whose worker dies is reclaimed after `redis.taskDebounce`, so a task may run
-   more than once — compaction results are idempotent.
+2. **Multiple Workers**: Run multiple worker instances. Each one picks the org
+   whose oldest task waited longest and claims tasks from that org's queue, and
+   it renews the lease of the tasks it is running so that a long compaction is
+   not picked up twice. A task whose worker dies is claimed again within twice
+   `redis.taskDebounce`, so a task may run more than once — compaction results
+   are idempotent.
 
-3. **Database Scaling**: PostgreSQL and S3 can be scaled independently based on
+3. **Redis Cluster**: Set `redis.mode: 'cluster'` (`REDIS_MODE=cluster`). An org's keys
+   live in one slot, so the orgs spread over the shards. See
+   [DEPLOYMENT.md](./DEPLOYMENT.md#redis-cluster).
+
+   **Redis Sentinel**: Set `redis.mode: 'sentinel'` (`REDIS_MODE=sentinel`) for one
+   primary with replicas that sentinels watch. See
+   [DEPLOYMENT.md](./DEPLOYMENT.md#redis-sentinel).
+
+4. **Database Scaling**: PostgreSQL and S3 can be scaled independently based on
    your needs.
 
 ### Missing Features

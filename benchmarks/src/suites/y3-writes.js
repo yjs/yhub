@@ -82,11 +82,11 @@ export default {
             'µs cpu per update': (m.server.cpuMs * 1000) / n,
             ...propagationRow(prop),
             'loopDelay p99 (ms)': m.server.loopDelayP99Ms,
-            streamLen: await cluster.streamLen({ org: config.hub.org, docid })
+            streamLen: await cluster.streamLen({ docid })
           })
           observer.close()
           writer.close()
-          await cluster.drain()
+          await cluster.purge()
         }
         report.note('The individual-edit case. `µs cpu per update` should be flat across S: a write is a buffer copy plus one `Y.createContentIdsFromUpdate` scan plus a Redis `XADD`, and no document is built (`src/server.js:778-788`). Any dependence on S here would refute tier B.')
       }
@@ -117,7 +117,7 @@ export default {
             'loopDelay p99 (ms)': m.server.loopDelayP99Ms
           })
           writer.close()
-          await cluster.drain()
+          await cluster.purge()
         }
         report.note('The agent flush. Compare `µs cpu per cell` here against Y3.1: if batching is cheaper per cell, agents should batch aggressively, and the whole cost model shifts from update *count* to update *bytes*.')
       }
@@ -193,7 +193,7 @@ export default {
             dropped: writers.filter(w => w.dropped).length
           })
           closeClients(writers)
-          await cluster.drain()
+          await cluster.purge()
         }
         report.note('The same write load concentrated on one document, so every writer is also a subscriber. The gap against Y3.3 at equal M *is* the per-subscriber delivery cost — that is the number `messages × subscribers` is multiplied by.')
       }
@@ -205,7 +205,9 @@ export default {
       run: async ({ report }) => {
         const cluster = await getCluster()
         const cells = config.scale.batchCells[config.scale.batchCells.length - 1]
-        for (const m of config.scale.writers) {
+        // see `scale.flushStormMax`: every agent receives every flush, so the bytes
+        // that go out grow with the square of the agents
+        for (const m of new Set(config.scale.writers.map(m => Math.min(m, config.scale.flushStormMax)))) {
           const docid = `y35-${m}`
           const agents = await connectClients({ count: m, target: () => ({ port: cluster.ports[0], docid }) })
           const human = await new RawClient({ port: cluster.ports[0], docid }).connect()
@@ -227,6 +229,7 @@ export default {
             'total out (MB)': agents.reduce((a, c) => a + c.bytesReceived, 0) / MB,
             'time (ms)': elapsed,
             'serverCpu (ms)': metrics.server.cpuMs,
+            'serverMem peak (MB)': metrics.server.rssPeakMB,
             ...propagationRow(prop),
             'loopDelay p99 (ms)': metrics.server.loopDelayP99Ms,
             'loopDelay max (ms)': metrics.server.loopDelayMaxMs,
@@ -235,9 +238,9 @@ export default {
           human.close()
           humanObserver.close()
           closeClients(agents)
-          await cluster.drain()
+          await cluster.purge()
         }
-        report.note('Bursty concentrated writes — the realistic worst case for an agent workload. `total out` against `total in` is the broadcast amplification. The propagation figures are a *separate* client making single small edits while the agents flush, i.e. what a human editing the same document feels; `loopDelay max` is the stall on the single relay thread that causes it.')
+        report.note('Capped at `scale.flushStormMax` = ' + config.scale.flushStormMax + ' agents, separately from the `writers` sweep: a server delivers what was written within a short interval as one batch, so every one of the M sockets is handed one frame of M flushes. `serverMem peak` is where that shows.\n\nBursty concentrated writes — the realistic worst case for an agent workload. `total out` against `total in` is the broadcast amplification. The propagation figures are a *separate* client making single small edits while the agents flush, i.e. what a human editing the same document feels; `loopDelay max` is the stall on the single relay thread that causes it.')
       }
     }
   ]

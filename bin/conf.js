@@ -38,18 +38,30 @@ const documentGrant = {
 }
 
 const bucket = env.getConf('s3-yhub-bucket')
+// what REDIS names: the node ('standalone', the default), one node of a cluster ('cluster'), or
+// one sentinel ('sentinel')
+const redisMode = env.getConf('redis-mode') ?? undefined
+const sentinelPassword = env.getConf('redis-sentinel-password')
 const corsOrigin = env.getConf('cors-origin') || null
 
 /**
  * @type {import('../src/types.js').YHubConfig}
  */
 export const conf = {
-  redis: {
+  redis: /** @type {import('../src/types.js').YHubConfig['redis']} */ ({
     url: env.ensureConf('redis'),
+    mode: redisMode,
+    ...(redisMode !== 'sentinel'
+      ? {}
+      : {
+          sentinelName: env.ensureConf('redis-sentinel-name'),
+          // only if the sentinels ask for a password of their own
+          sentinelOptions: sentinelPassword == null ? undefined : { sentinelClientOptions: { password: sentinelPassword } }
+        }),
     prefix: env.getConf('redis-prefix') || 'yhub',
     taskDebounce: number.parseInt(env.getConf('redis-task-debounce') || '10000'),
     minMessageLifetime: number.parseInt(env.getConf('redis-min-message-lifetime') || '60000')
-  },
+  }),
   postgres: env.ensureConf('postgres'),
   auth: createAuthPlugin({
     // Open demo server: the userid is taken straight from the connection

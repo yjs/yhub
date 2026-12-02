@@ -1,7 +1,7 @@
 import * as promise from 'lib0/promise'
 import config from './config.js'
-import { Reporter, freeDiskGiB } from './report.js'
-import { stopCluster, reclaimStorage, takeTaskFailures } from './cluster.js'
+import { Reporter, freeDiskGiB, fmtNumber } from './report.js'
+import { stopCluster, killCluster, cleanUp, useOrg, takeTaskFailures } from './cluster.js'
 import { derivedSection } from './derive.js'
 
 /**
@@ -64,10 +64,31 @@ const preflight = () => {
   }
 }
 
+const outPath = new URL('../' + config.run.outFile, import.meta.url).pathname
+
+/**
+ * The memory guard, the only interval of the runner. A join storm or a flush
+ * storm that is sized past the machine takes every byte there is within
+ * seconds, and a machine without swap then kills processes, not necessarily
+ * these. Below `run.memoryFloorMB` the run ends instead: the hub processes are
+ * killed, which frees what they hold, and what was measured so far is written.
+ *
+ * @param {Reporter} report
+ */
+const guardMemory = report => setInterval(() => {
+  const available = process.availableMemory() / 1024 ** 2
+  if (available >= config.run.memoryFloorMB) return
+  killCluster()
+  report.note(`**stopped:** ${available.toFixed(0)} MB of memory were left on the machine, less than \`run.memoryFloorMB\` = ${config.run.memoryFloorMB}. The run ended here. Lower the scale of this benchmark (\`joinStormMax\`, \`rampMax\`, \`flushStormMax\`, \`scenario\`) for this machine.`)
+  report.write(outPath, derivedSection(report))
+  process.exit(1)
+}, 200).unref()
+
 const run = async () => {
   preflight()
   const report = new Reporter(config)
   const ctx = { config, report }
+  guardMemory(report)
   // y0 always runs: it lists the fixtures every other group is measured against,
   // and generating them up front keeps generation cost out of the timings.
   for (const suiteId of Object.keys(suiteFiles)) {
@@ -75,22 +96,32 @@ const run = async () => {
     const suite = (await import(suiteFiles[/** @type {keyof typeof suiteFiles} */ (suiteId)])).default
     for (const bench of suite.benchmarks.filter(/** @param {any} b */ b => benchSelected(b.id))) {
       const benchReport = report.begin({ suite: suiteId, suiteTitle: suite.title, id: bench.id, name: bench.name })
+      useOrg(bench.id)
       try {
         await withTimeout(bench.run({ ...ctx, report: benchReport }), config.run.benchmarkTimeoutMs, bench.id)
       } catch (err) {
         benchReport.note(`**failed:** ${/** @type {Error} */ (err).message}`)
+        // whatever state it left the hubs in, the next benchmark starts fresh ones
+        await stopCluster()
       } finally {
         const failures = takeTaskFailures()
         if (failures > 0) {
           benchReport.warn(`${failures} compaction task(s) failed during this benchmark, so these numbers are not a valid measurement. The usual cause is a full S3 backend: compaction then fails rather than slows, the document is never persisted, and everything downstream of it is wrong. Check free disk and re-run.`)
         }
         benchReport.close()
-        await reclaimStorage()
+        try {
+          const left = await cleanUp()
+          if (left != null) {
+            report.leftBehind.push({ benchmark: bench.id, ...left })
+            console.log(`  \x1b[2mleft behind: ${Object.entries(left).map(([k, v]) => `${k}=${fmtNumber(v)}`).join('  ')}\x1b[0m`)
+          }
+        } catch (err) {
+          console.warn(`  \x1b[2mcleanup failed: ${/** @type {Error} */ (err).message}\x1b[0m`)
+        }
       }
     }
   }
   await stopCluster()
-  const outPath = new URL('../' + config.run.outFile, import.meta.url).pathname
   report.write(outPath, derivedSection(report))
 }
 

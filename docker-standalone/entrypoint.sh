@@ -51,9 +51,14 @@ if [ "$PG_FIRST_RUN" = "1" ]; then
   echo "Created yhub role and database."
 fi
 
-# --- Init DB tables + Redis consumer group ---
+# --- Init DB tables ---
 echo "Initializing yhub tables..."
 node ./bin/init-db.js
+
+# --- Migrate the Redis keys of a volume that 0.11 wrote ---
+# On every start: a second run finds nothing to do.
+echo "Migrating Redis keys..."
+node ./bin/migrate-redis.js
 
 # --- Graceful shutdown ---
 cleanup() {

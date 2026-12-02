@@ -1,6 +1,7 @@
 import * as t from 'lib0/testing'
 import * as promise from 'lib0/promise'
 import * as env from 'lib0/environment'
+import * as net from 'node:net'
 import { spawn } from 'node:child_process'
 import WebSocket from 'ws'
 import { wsCloseDraining } from '@y/hub'
@@ -40,6 +41,9 @@ export const testShutdownOnSigterm = async tc => {
       PORT: shutdownPort.toString(),
       POSTGRES: env.ensureConf('postgres-testing'),
       S3_YHUB_BUCKET: env.ensureConf('S3_YHUB_TEST_BUCKET'),
+      REDIS: utils.redisUrl,
+      REDIS_MODE: utils.mode,
+      REDIS_SENTINEL_NAME: utils.sentinelName,
       // its own prefix - its worker must not claim the tasks of the shared test hub
       REDIS_PREFIX: 'yhub:testing:shutdown',
       SHUTDOWN_DRAIN_MS: '5000',
@@ -58,5 +62,42 @@ export const testShutdownOnSigterm = async tc => {
     t.assert(child.exitCode === 0, 'exited by itself, cleanly')
   } finally {
     child.kill('SIGKILL')
+  }
+}
+
+/**
+ * yhub requires RESP3. A redis - or a proxy in front of it - that does not speak it answers the
+ * `HELLO 3` of the handshake with an error: the process says so and exits, instead of trying
+ * again a thousand times.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testExitsWithoutResp3 = async _tc => {
+  // answers every command, and knows no HELLO
+  const server = net.createServer(socket => {
+    socket.on('data', data => {
+      for (const command of data.toString().split('*').slice(1)) socket.write(/hello/i.test(command) ? "-ERR unknown command 'HELLO'\r\n" : '+OK\r\n')
+    })
+    socket.on('error', () => {})
+  })
+  await promise.create(resolve => server.listen(0, '127.0.0.1', () => resolve(undefined)))
+  const child = spawn(process.execPath, ['bin/yhub.js'], {
+    env: {
+      ...process.env,
+      PORT: shutdownPort.toString(),
+      POSTGRES: env.ensureConf('postgres-testing'),
+      S3_YHUB_BUCKET: env.ensureConf('S3_YHUB_TEST_BUCKET'),
+      REDIS: `redis://127.0.0.1:${/** @type {net.AddressInfo} */ (server.address()).port}`,
+      REDIS_MODE: 'standalone',
+      REDIS_PREFIX: 'yhub:testing:shutdown'
+    },
+    stdio: 'ignore'
+  })
+  try {
+    await promise.until(10_000, () => child.exitCode !== null || child.signalCode !== null)
+    t.assert(child.exitCode === 1)
+  } finally {
+    child.kill('SIGKILL')
+    server.close()
   }
 }

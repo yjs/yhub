@@ -11,7 +11,7 @@ import { stats } from '../report.js'
  * The background cost nobody sees, and the group most relevant to
  * agent-generated content. Compaction is triggered when a document receives its
  * first write after being idle and re-triggered immediately after each
- * compaction while the stream is non-empty (`src/stream.js:192-197`), so a
+ * compaction while the stream is non-empty (the `trimMessages` script in `src/stream.js`), so a
  * continuously edited document is compacted roughly every `taskDebounce` seconds and
  * **every compaction rewrites the whole document**.
  */
@@ -112,7 +112,7 @@ export default {
           })
           reader.close()
         }
-        report.note('The central trade-off. Compacting less often means less rewriting, but longer Redis streams, more uncompacted Postgres rows, more S3 GETs per sync, and a slower sync. Read `write amplification` against `syncTime after growth` to pick a setting for your growth rate.\n\n**This parameter used to have a floor that was not about the trade-off at all**: `taskDebounce` is the `XAUTOCLAIM` min-idle-time, and a worker re-claimed with its own consumer name, so any value below the actual compaction time made it run the same task twice (see Y6.2). The worker now renews the lease of a running task, so values under the compaction times in Y5.1 measure the trade-off rather than a broken configuration.')
+        report.note('The central trade-off. Compacting less often means less rewriting, but longer Redis streams, more uncompacted Postgres rows, more S3 GETs per sync, and a slower sync. Read `write amplification` against `syncTime after growth` to pick a setting for your growth rate.\n\n**This parameter used to have a floor that was not about the trade-off at all**: `taskDebounce` was the `XAUTOCLAIM` min-idle-time, and a worker re-claimed with its own consumer name, so any value below the actual compaction time made it run the same task twice (see Y6.2). The worker now renews the lease of a running task, so values under the compaction times in Y5.1 measure the trade-off rather than a broken configuration.')
       }
     },
     {
@@ -235,8 +235,7 @@ export default {
           's3 written (MB)': m.worker.s3.putBytes / MB
         })
         writer.close()
-        await cluster.drain()
-        report.note('Is compaction keeping up? A flat `streamLen` and `pgRows` mean yes. Rising ones mean no — and because every uncompacted row is an extra S3 GET on every sync, every sync is getting more expensive while it happens. This is the metric to alert on in production.')
+        report.note('Is compaction keeping up? A flat `pgRows` means yes. A rising one means no — and because every uncompacted row is an extra S3 GET on every sync, every sync is getting more expensive while it happens. This is the metric to alert on in production. `streamLen` says less: an entry stays in the stream for `minMessageLifetime` (60 s by default) whether it was compacted or not, so the stream holds the last minute of edits and grows for as long as this benchmark holds.')
       }
     }
   ]

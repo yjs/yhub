@@ -50,7 +50,8 @@ All binary data in YHub has an explicit schema with version information. This ap
 | `asset:retrievable:v1` | v1 | Reference to external storage (plugin) |
 | `ydoc:update:v1` | v1 | Y.js update message (Redis) |
 | `ydoc:tombstone:v1` | v1 | Document deletion notice (Redis) |
-| `awareness:v1` | v1 | Awareness protocol message (Redis) |
+| `auth:check:v1` | v1 | Permission re-check directive (Redis) |
+| `stream:v1` / `awareness:v1` | v1 | Notification on a document's pub/sub channel (Redis) |
 | `version:v1` | v1 | Named version (assembled from a `yhub_ydoc_versions_v1` row) |
 | `compact` | current | Document compaction task |
 
@@ -116,7 +117,7 @@ This simplified table layout provides several advantages:
 
 One record per deleted document — the durable answer to "is this document gone?". Redis cannot hold
 that fact: the `ydoc:tombstone:v1` entry that notifies connected clients is trimmed away with the rest
-of the stream within `minMessageLifetime`.
+of the stream once it is older than `minMessageLifetime`.
 
 ```sql
 CREATE TABLE yhub_ydoc_tombstones_v1 (
@@ -297,19 +298,23 @@ By storing non-GC snapshots at regular intervals, clients needing edit history c
 
 ---
 
-## Task Queue (Redis)
+## Task Queues (Redis)
 
 ### Architecture
 
-YHub uses Redis Streams for distributed task processing:
+Compaction tasks live in one queue per org, and one global index lists the orgs that have tasks
+(design: [proposals/document-stream.md](./proposals/document-stream.md) §5).
 
-- **Worker Stream**: `{prefix}:worker` (default: `yhub:worker`)
-- **Consumer Group**: `{prefix}:worker`
+- **Task queue**: `{prefix}:task:{<org>}`, a Redis stream with the consumer group `worker`. Every
+  task is in the group's pending list from the moment it is enqueued: the write hands it to the
+  pseudo-consumer `pending`, and a worker takes it over with `XCLAIM`.
+- **Task index**: `{prefix}:next_task_id:{orgs}`, a zset: org → the time at which its oldest
+  waiting task began to wait. An org is *due* when that time is `taskDebounce` ago.
 - **Consumer Name**: UUID per worker instance
 
 ### Task Structure
 
-Currently, the task queue supports document compaction tasks:
+A queue entry is `compact: <docid>:<branch>` (both uri-encoded). A worker reads it as:
 
 ```javascript
 {
@@ -319,17 +324,23 @@ Currently, the task queue supports document compaction tasks:
     docid: string,
     branch: string
   },
-  redisClock: string   // Redis stream message ID for correlation
+  redisClock: string   // the id of the queue entry - unique within the queue of its org
 }
 ```
 
 ### Task Lifecycle
 
-1. **Creation**: When a new message arrives for a document with no existing stream, a `compact` task is added to the worker queue
-2. **Debounce**: Tasks have a configurable delay (default: 10 seconds) before being claimed, allowing message batching
-3. **Processing**: Worker claims task, compacts document, persists to PostgreSQL
-4. **Completion**: Task removed, Redis stream trimmed
-5. **Continuation**: If messages remain after trim, a new task is re-queued
+1. **Creation**: When a message arrives for a document with no existing stream, the same script adds a `compact` task to the org's queue. The process that wrote lists the org in the task index with its next flush, at most `redis.orgUpdatedFlushInterval` (1 s) later.
+2. **Debounce**: A task can be claimed once it idled for `redis.taskDebounce` (default: 120 seconds; 10 seconds in the bundled `bin` config), allowing message batching
+3. **Pick and visit**: A worker picks the due org with the lowest score, claims tasks from its queue (as many as it has free slots), and writes the org's score back: the time at which the oldest task that is still waiting began to wait
+4. **Processing**: The worker compacts the document and persists it to PostgreSQL, renewing its claim meanwhile
+5. **Completion**: Task removed, Redis stream trimmed
+6. **Continuation**: If messages remain after trim, a new task is re-queued
+7. **Unlisting**: A visit that finds the queue empty deletes it, and the worker removes the org from the index. It then looks at the queue once more and lists the org again if a task arrived in between
+
+A task whose worker died stops being renewed and is claimed by another worker within twice `taskDebounce`.
+
+The listing and the task are written by separate calls on different slots, so a process that dies between them can leave a task whose org is not listed. A cleanup repairs that: every 100th iteration of a worker scans about 1,000 keys of one Redis node for task queues and lists their orgs (`{prefix}:cleanup:{orgs}` holds the scan cursors). Until then the document's updates stay in its stream, readable but not compacted.
 
 The creation step relies on `EXISTS(liveStream) == 0` as the signal to enqueue, which means there is at most one pending task per live document at any time. Operations that remove the live key (notably `Stream.quarantine`) must leave a NOP entry behind so this invariant is preserved across the operation.
 
@@ -351,18 +362,9 @@ Messages distributed via Redis Streams follow versioned schemas:
 
 ```javascript
 {
-  type: 'update:v1',
-  update: Uint8Array,              // Y.js binary update
-  attributions: Uint8Array | null  // Optional attribution data
-}
-```
-
-### Awareness Message (`awareness:v1`)
-
-```javascript
-{
-  type: 'awareness:v1',
-  update: Uint8Array   // Awareness protocol binary data
+  type: 'ydoc:update:v1',
+  update: Uint8Array,      // Y.js binary update
+  contentmap: Uint8Array   // who inserted and deleted what
 }
 ```
 
@@ -379,7 +381,8 @@ Payload-free on purpose: clients are kicked identically for hard and soft deleti
 that needs the distinction reads `yhub_ydoc_tombstones_v1`. That also makes it replay-idempotent, so
 unlike `auth:check:v1` it survives `unquarantine` re-injection without a special case.
 
-This is a *notification*, never the record — it is trimmed away like any other entry. A hard
+This is a *notification*, never the record — it is trimmed away like any other entry, once it is
+older than `minMessageLifetime`, so that every server that follows the document reads it. A hard
 deletion clears the stream with `XTRIM MAXLEN 0` rather than `DEL` before adding it: `DEL` would
 reset the stream's `last_id`, so the notice could be assigned an id sorting *below* the clock a
 subscriber already passed within the same millisecond, and the clients that were writing just now
@@ -389,26 +392,41 @@ let the next write enqueue a second compact task beside the pending one, the sam
 
 ### Stream Storage Format
 
-- **Document Streams**: `{prefix}:room:{org}:{docid}:{branch}` (URL-encoded components; the `room` in the key spelling deliberately predates the DocRef rename)
-- **Quarantined Document Streams**: `{prefix}:quarantine_room:{org}:{docid}:{branch}:{qid}` (see [Quarantine](#quarantine))
+Every key of an org carries the Redis Cluster hash tag `{<org>}` — the braces are part of the key — so all of them live in one slot. The global indexes carry the tag `{orgs}`. `src/redis/keys.js` lists every key.
+
+- **Document Streams**: `{prefix}:doc:{<org>}:{docid}:{branch}` (URL-encoded components)
+- **Quarantined Document Streams**: `{prefix}:quarantine:{<org>}:{docid}:{branch}:{qid}` (see [Quarantine](#quarantine))
 - **Message Field**: Each message stored with field `m` containing the encoded buffer. Entries whose field is something other than `m` are skipped by every read path (used for NOP markers — see [Quarantine](#quarantine)).
 - **Clock Format**: `"{timestamp}-{sequence}"` (e.g., `"1704067200000-5"`)
-- **Updated-orgs index**: `{prefix}:org_last_change:{orgs}`, a hash of every org that ever changed a document → the ms of the stream id of its last content message (`t`), and `{prefix}:org_updated:{orgs}`, a zset with one member `{org}:{t}` per org, scored by when the index learned of that change (redis TIME, raised to the latest score + 1 when the clock is behind it, so scores strictly increase). Both are kept forever — one entry per org — and start empty: nothing is backfilled from postgres, an org enters with its first change after the upgrade or when the worker compacts one of its documents (with that document's last change). One Lua script (`updateOrgsScript`) writes them: it raises an org's `t` and swaps the org's member for a restamped one only when `t` went up — it finds the old member through the hash, so neither key may be edited by hand. Each process reports the orgs of the content messages it appends in one call every `redis.orgUpdatedFlushInterval` (1 s); the compact worker reports a document's last change before it trims the stream, which repairs a batch a crashed process lost. `GET /updated/v1` pages the zset with plain redis reads (API.md, "Updated orgs").
+- **Updated-documents index**: `{prefix}:doc_updated:{<org>}`, a zset of the org's documents with live stream content, scored by the ms of their last change.
+- **Updated-orgs index**: `{prefix}:org_last_change:{orgs}`, a hash of every org that ever changed a document → the ms of the stream id of its last content message (`t`), and `{prefix}:org_updated:{orgs}`, a zset with one member `{org}:{t}` per org, scored by when the index learned of that change: its learn stamp, the redis TIME in ms × 1000, or the latest stamp + 1 if that is higher. So every org has a stamp of its own, and stamps strictly increase. Both are kept forever — one entry per org — and start empty: nothing is backfilled from postgres, an org enters with its first change after the upgrade or when the worker compacts one of its documents (with that document's last change). One Lua script (`updateOrgs`) writes them: it raises an org's `t` and swaps the org's member for a restamped one only when `t` went up — it finds the old member through the hash, so neither key may be edited by hand. Each process reports the orgs it wrote to in one call every `redis.orgUpdatedFlushInterval` (1 s); the compact worker reports a document's last change before it trims the stream, which repairs a batch a crashed process lost. `GET /updated/v1` pages the zset with plain redis reads (API.md, "Updated orgs").
+- **Documents with compaction off**: `{prefix}:compaction_disabled:{<org>}`, a set.
+
+### Awareness
+
+Presence is not on the document stream. Redis holds its current state per document, not its history:
+
+- `{prefix}:aw:{<org>}:{docid}:{branch}`, a hash: clientid → `<clock>:<state json>`
+- `{prefix}:aw_updated:{<org>}:{docid}:{branch}`, a zset: clientid → the stamp of its last accepted change
+
+A write is accepted by the rule of y-protocols — a higher clock, or the same clock with null over non-null — inside one Lua script, so the echoes that clients send for every remote change they apply end there. Every state is stamped with the `userid` of whoever wrote it (`null` for an anonymous connection); a state that is not a JSON object is stored as an empty object. Both keys expire `outdatedTimeout` (30 s) after the last accepted change. A document with presence only has no stream and no compaction task.
 
 ### Message Lifecycle
 
-1. Messages added to document streams via `XADD`
-2. Subscribers receive messages via `XREAD` with blocking
+1. Messages added to document streams via `XADD`. The same script publishes the entry's id on the document's sharded pub/sub channel, `{prefix}:notify:{<org>}:{docid}:{branch}`
+2. A server that has the document open pulls the stream up to the announced id (`XREAD` without `BLOCK`) and sends what is new to its clients. Presence is announced on the same channel and pulled the same way
 3. Messages retained for minimum lifetime (default: 1 minute)
 4. Trimmed during compaction based on age
+
+Pub/sub delivers at most once. A server that was promised an id it can no longer read, or whose pub/sub connection was down for longer than `minMessageLifetime`, has fallen behind: it closes the document's sockets with `1013`, and the clients sync again.
 
 ### Quarantine
 
 Operational recovery path for documents whose updates repeatedly fail to compact. Exposed on the `Stream` instance as `quarantine(docRef)`, `getQuarantineStreams(docRef)`, `getAllQuarantineStreams()`, and `unquarantine(docRef, qid)`.
 
-- **Quarantine key**: `{prefix}:quarantine_room:{org}:{docid}:{branch}:{qid}`. One key per quarantined snapshot; `qid` is a fresh UUID, so repeated quarantines on the same document accumulate rather than overwrite.
-- **Invariant preserved**: the compact worker queue holds at most one pending task per live document. `quarantine` atomically renames the live stream to a quarantine key and inserts a NOP entry (field `nop`, not `m`) into the now-empty live key. The NOP keeps `EXISTS(live) == 1`, so a subsequent `addMessage` does not enqueue a second compact task alongside the pre-quarantine one. Without the NOP, two tasks for the same document would race the worker into duplicate `persistence.store` calls at the same `lastClock`.
-- **Quarantined streams are read-only by convention**: nothing in the system writes to `quarantine_room:*` keys. `unquarantine` relies on this when it XRANGEs the contents and then DELs the key in a follow-up write — concurrent writers would silently lose data.
+- **Quarantine key**: `{prefix}:quarantine:{<org>}:{docid}:{branch}:{qid}`. One key per quarantined snapshot; `qid` is a fresh UUID, so repeated quarantines on the same document accumulate rather than overwrite.
+- **Invariant preserved**: the org's task queue holds at most one pending task per live document. `quarantine` atomically renames the live stream to a quarantine key and inserts a NOP entry (field `nop`, not `m`) into the now-empty live key. The NOP keeps `EXISTS(live) == 1`, so a subsequent `addMessage` does not enqueue a second compact task alongside the pre-quarantine one. Without the NOP, two tasks for the same document would race the worker into duplicate `persistence.store` calls at the same `lastClock`.
+- **Quarantined streams are read-only by convention**: nothing in the system writes to `quarantine:*` keys. `unquarantine` relies on this when it XRANGEs the contents and then DELs the key in a follow-up write — concurrent writers would silently lose data.
 - **NOP entries** are ignored by the normal read path (`getMessages` filters on `message.m != null`) and trimmed by the usual `XTRIM MINID` when they age past `minMessageLifetime`.
 
 ---

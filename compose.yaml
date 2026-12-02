@@ -6,6 +6,9 @@
 #
 # The `app` profile additionally runs yhub itself in containers:
 #   docker compose --profile app up
+# The `cluster` profile additionally runs a redis cluster, for `npm run test:cluster`.
+# The `sentinel` profile additionally runs a primary with a replica and three sentinels, for
+# `npm run test:sentinel`.
 services:
   valkey:
     image: docker.io/valkey/valkey:alpine
@@ -13,6 +16,63 @@ services:
       - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - valkey:/data
+  # Three primaries in one container. The ports are the same inside and outside and the nodes
+  # announce 127.0.0.1, so the nodes and the host reach every node at the address the cluster
+  # hands out. Nothing is kept: a new container is a new cluster. The nodes ask for a password
+  # (`yhub-dev`), so the suite shows that the one in the url reaches every node.
+  valkey-cluster:
+    image: docker.io/valkey/valkey:alpine
+    profiles: ["cluster"]
+    ports:
+      - "127.0.0.1:${REDIS_CLUSTER_PORT_0:-7000}:${REDIS_CLUSTER_PORT_0:-7000}"
+      - "127.0.0.1:${REDIS_CLUSTER_PORT_1:-7001}:${REDIS_CLUSTER_PORT_1:-7001}"
+      - "127.0.0.1:${REDIS_CLUSTER_PORT_2:-7002}:${REDIS_CLUSTER_PORT_2:-7002}"
+    environment:
+      PORTS: "${REDIS_CLUSTER_PORT_0:-7000} ${REDIS_CLUSTER_PORT_1:-7001} ${REDIS_CLUSTER_PORT_2:-7002}"
+    command:
+      - sh
+      - -c
+      - |
+        cd /tmp
+        for port in $$PORTS; do
+          valkey-server --port $$port --protected-mode no --requirepass yhub-dev --masterauth yhub-dev --cluster-enabled yes --cluster-config-file nodes-$$port.conf --cluster-announce-ip 127.0.0.1 --save '' --appendonly no --daemonize yes
+        done
+        nodes=$$(for port in $$PORTS; do printf '127.0.0.1:%s ' $$port; done)
+        until valkey-cli --no-auth-warning -a yhub-dev -p $${PORTS%% *} cluster info | grep -q cluster_state:ok; do
+          valkey-cli --no-auth-warning -a yhub-dev --cluster create $$nodes --cluster-yes
+          sleep 1
+        done
+        exec tail -f /dev/null
+  # A primary, its replica and three sentinels in one container. The sentinels call the master
+  # `yhub`. As in the cluster, the ports are the same inside and outside and everything announces
+  # 127.0.0.1, so the host reaches a node at the address the sentinels hand out. Nothing is kept.
+  # The nodes ask for one password (`yhub-dev`) and the sentinels for another
+  # (`yhub-dev-sentinel`).
+  valkey-sentinel:
+    image: docker.io/valkey/valkey:alpine
+    profiles: ["sentinel"]
+    ports:
+      - "127.0.0.1:${REDIS_SENTINEL_PORT_0:-7010}:${REDIS_SENTINEL_PORT_0:-7010}"
+      - "127.0.0.1:${REDIS_SENTINEL_PORT_1:-7011}:${REDIS_SENTINEL_PORT_1:-7011}"
+      - "127.0.0.1:${REDIS_SENTINEL_PORT_2:-7012}:${REDIS_SENTINEL_PORT_2:-7012}"
+      - "127.0.0.1:${REDIS_SENTINEL_PORT_3:-7013}:${REDIS_SENTINEL_PORT_3:-7013}"
+      - "127.0.0.1:${REDIS_SENTINEL_PORT_4:-7014}:${REDIS_SENTINEL_PORT_4:-7014}"
+    environment:
+      # the primary, the replica, the three sentinels
+      PORTS: "${REDIS_SENTINEL_PORT_0:-7010} ${REDIS_SENTINEL_PORT_1:-7011} ${REDIS_SENTINEL_PORT_2:-7012} ${REDIS_SENTINEL_PORT_3:-7013} ${REDIS_SENTINEL_PORT_4:-7014}"
+    command:
+      - sh
+      - -c
+      - |
+        cd /tmp
+        set -- $$PORTS
+        valkey-server --port $$1 --protected-mode no --requirepass yhub-dev --masterauth yhub-dev --replica-announce-ip 127.0.0.1 --save '' --appendonly no --logfile valkey-$$1.log --daemonize yes
+        valkey-server --port $$2 --protected-mode no --requirepass yhub-dev --masterauth yhub-dev --replicaof 127.0.0.1 $$1 --replica-announce-ip 127.0.0.1 --save '' --appendonly no --logfile valkey-$$2.log --daemonize yes
+        for port in $$3 $$4 $$5; do
+          printf 'port %s\nprotected-mode no\ndaemonize yes\nlogfile sentinel-%s.log\nrequirepass yhub-dev-sentinel\nsentinel sentinel-pass yhub-dev-sentinel\nsentinel announce-ip 127.0.0.1\nsentinel monitor yhub 127.0.0.1 %s 2\nsentinel auth-pass yhub yhub-dev\nsentinel down-after-milliseconds yhub 2000\nsentinel failover-timeout yhub 10000\n' $$port $$port $$1 > sentinel-$$port.conf
+          valkey-server sentinel-$$port.conf --sentinel
+        done
+        exec tail -f /dev/null
   postgres:
     image: docker.io/library/postgres:16-alpine
     ports:

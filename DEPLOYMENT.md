@@ -17,8 +17,13 @@ VersityGW. MinIO's community edition is archived and its Docker images were remo
 
 ## 1. Set Up Redis
 
-Provision a Redis instance. y/hub uses Redis streams and pub/sub for real-time
-updates.
+Provision Redis 7.0 or later, or Valkey 7.2 or later: a single node, a cluster
+(see [Redis Cluster](#redis-cluster)), or a primary with replicas that sentinels watch
+(see [Redis Sentinel](#redis-sentinel)). y/hub uses Redis streams, Lua scripts and sharded pub/sub
+for real-time updates.
+
+y/hub speaks RESP3 with Redis, and exits at start if Redis refuses it. Every supported Redis and
+Valkey speaks it. A proxy between y/hub and Redis must speak it too.
 
 **Environment variable:**
 
@@ -26,6 +31,8 @@ updates.
 REDIS=redis://localhost:6379
 REDIS_PREFIX=yhub
 ```
+
+The prefix must not contain `{`: every key carries a hash tag (`{prefix}:doc:{<org>}:...`).
 
 ### Eviction policy
 
@@ -35,9 +42,10 @@ Configure Redis / Valkey with the `volatile-lru` eviction policy:
 maxmemory-policy volatile-lru
 ```
 
-y/hub sets an expiry only on cached HTTP API responses. Update streams are
-written without a TTL, so `volatile-lru` reclaims memory from the cache while
-leaving the streams untouched.
+y/hub sets an expiry only on cached HTTP API responses and on presence
+(awareness), which clients send again every 15 seconds. Update streams, task
+queues and the org indexes are written without a TTL, so `volatile-lru` reclaims
+memory from the cache and from presence while leaving them untouched.
 
 Do **not** use `allkeys-lru`, `allkeys-lfu`, or `allkeys-random` — these evict
 update streams, which causes **data loss**.
@@ -57,6 +65,150 @@ full working set.
 
 Persistence (AOF/RDB) is recommended as well, so that a Redis restart does not
 discard updates that the worker has not yet persisted.
+
+### Redis Cluster
+
+Set `redis.mode: 'cluster'` (`REDIS_MODE=cluster` for the bin scripts). `REDIS` then names one node
+of the cluster, and y/hub discovers the others. The user, the password and `rediss:` of the url
+apply to every node. Servers and workers must all be configured the
+same way.
+
+Every key that belongs to an org carries the hash tag `{<org>}`, so all of an org's documents live
+in one slot, and with it on one shard. The orgs spread over the shards. The global indexes - which
+orgs changed, and which orgs have compaction tasks - live in the slot of the tag `{orgs}`.
+
+What to know before running on a cluster:
+
+* **One org is at most one shard.** This fits many orgs of similar size. A single org that
+  outgrows a shard cannot be split.
+* **Every org needs the `{orgs}` shard.** While that shard has no primary, no org is listed and no
+  worker picks one, so nothing is compacted, on any shard.
+* **Set `cluster-require-full-coverage no`.** With the default (`yes`), a shard without a primary
+  makes every other shard refuse commands too. With `no`, the documents of the other shards are
+  still written and read meanwhile. A y/hub process that is connected keeps trying to reach the
+  shard for as long as it has no primary, and uses it again when it has one.
+* **A failover can lose the last writes of a node** (replication is asynchronous). y/hub notices
+  what a server was promised and can no longer read: it closes that document's sockets with
+  `1013`, the clients reconnect, and a client that holds the lost updates sends them again. A lost
+  task listing is repaired by the worker's cleanup, which scans for task queues in the background
+  (about 2.8 hours per million keys with 10 idle workers); until then that org's updates stay in
+  Redis, readable but not compacted.
+* **After trouble with any node, a server pulls every document it has open**, and after a pub/sub
+  outage longer than `redis.minMessageLifetime` it closes all of its sockets, whichever shard was
+  affected. The clients reconnect and sync again.
+* **Move slots with `CLUSTER MIGRATESLOTS`** (Valkey 9). A classic reshard
+  (`redis-cli --cluster reshard`) moves a slot key by key, and while it does, writes that touch
+  several keys of the slot fail with `TRYAGAIN`. y/hub does not retry those: the websocket that
+  wrote is closed with `1011` and its client reconnects.
+* **A primary whose host or network fails without closing its connections** stays unreachable for
+  a y/hub process until the node answers again or the operating system gives the connections up,
+  although the cluster fails over within seconds. This is a limit of the redis client
+  (node-redis); restart the affected processes if it lasts.
+* **A process that starts while a primary is down does not come up** ([redis/node-redis#3592](https://github.com/redis/node-redis/issues/3592),
+  closed upstream on 2026-11-25; node-redis 6.4.0 does not have the fix). It reaches no shard, and
+  a server does not open its port. It comes up if that primary returns at its address. After a
+  failover to a replica it does not, and it exits only after 1,000 failed connection attempts:
+  about 43 minutes if the connections are refused, hours if they time out. Its supervisor then
+  starts it again. A startup probe on the server's port does so sooner.
+
+### Redis Sentinel
+
+For one primary with replicas that sentinels watch. Set `redis.mode: 'sentinel'` and
+`redis.sentinelName` to the name the sentinels call the master (`REDIS_MODE=sentinel` and
+`REDIS_SENTINEL_NAME` for the bin scripts). `REDIS` then names one sentinel. y/hub asks it for
+the master and for the other sentinels, sends every command to the master, and follows a failover
+by itself. Servers and workers must all be configured the same way.
+
+```js
+redis: {
+  mode: 'sentinel',
+  url: 'redis://:secret@sentinel.example.com:26379',
+  sentinelName: 'mymaster',
+  prefix: 'yhub'
+}
+```
+
+What the url means:
+
+* **Host and port: one sentinel** (port 26379 if none is given). It must answer when a process
+  starts; from then on y/hub knows every sentinel. To start while that sentinel is down, name
+  more of them in `redis.sentinelOptions.sentinelRootNodes`, or use a name that resolves to all
+  of them, such as a Kubernetes Service.
+* **User, password and database: those of the Redis nodes,** as in the other modes.
+* **`rediss:`** turns on TLS for the sentinels and the nodes alike.
+
+`redis.sentinelOptions` is passed to the Redis client's `createSentinel`:
+
+* **Sentinels that ask for a password of their own** get it from
+  `sentinelOptions.sentinelClientOptions` (`REDIS_SENTINEL_PASSWORD` for the bin scripts).
+* **Sentinels that hand out addresses y/hub cannot reach** (another network, NAT) need
+  `sentinelOptions.nodeAddressMap`.
+
+What to know before running with sentinels:
+
+* **y/hub reads from the master only.** Replicas are there for the failover, not for load.
+  `sentinelOptions.replicaPoolSize` would make the Redis client send plain reads to the
+  replicas. That is not fully supported, and y/hub logs a warning at start when it is set.
+  Replication is asynchronous, so a replica can be behind the master. Two known issues follow
+  from that, and neither is solved:
+  * **Clients are disconnected.** The master announces a write, and the server reads the
+    document from a replica that does not have the write yet. The server reads once more, at
+    once. If the write is still missing, it closes that document's sockets with `1013`, and
+    the clients reconnect and sync again.
+  * **A client can miss a write until the document's next one.** When a server starts to
+    follow a document, and after trouble on its Redis connection, it reads the document without
+    an announcement to compare with. If the replica is behind at that moment, the read returns
+    too little and nothing shows it. The server's clients get the missing write together with
+    the next write to the document.
+
+  None of our tests and failover runs read from replicas.
+* **A failover costs connected clients a pause, and usually nothing else.** Writes wait while
+  there is no master and go on once a replica is promoted. In our runs the pause was the
+  sentinels' `down-after-milliseconds` plus about 3 seconds (5 and 13 seconds with 2 and 10), no
+  websocket was closed, and no update was lost.
+* **A failover can lose the last writes of the primary** (replication is asynchronous). y/hub
+  notices what a server was promised and can no longer read: it closes that document's sockets
+  with `1013`, the clients reconnect, and a client that holds the lost updates sends them again.
+  A lost task listing is repaired by the worker's cleanup.
+* **After a failover, a server pulls every document it has open.** If the failover took longer
+  than `redis.minMessageLifetime`, it closes all of its sockets instead, and the clients sync
+  again.
+* **A pub/sub connection that breaks by itself is not noticed** (a limit of the redis client,
+  node-redis). The few notifications that are published until it is back are lost. A document
+  that was written in that moment reaches the clients of that server with its next write.
+* **y/hub pings the sentinels it is connected to.** It hears of a new master from one sentinel.
+  If that sentinel stops answering together with the primary, for example on a host that froze,
+  y/hub drops it after about 4 seconds and asks another one. In our two runs every process was
+  on the new master within 13 seconds, and no websocket was closed. The ping (every second) and
+  the timeout (3 seconds) are `pingInterval` and `socket.socketTimeout` in
+  `sentinelOptions.sentinelClientOptions`. Change them together: without the ping, the timeout
+  closes a connection that is only idle.
+* **A primary without persistence must not restart by itself.** It would come back empty before
+  the sentinels notice, and its replicas would copy the empty state. This is Redis's own advice
+  for replication; y/hub cannot detect it.
+* **For the migration from 0.11,** `bin/migrate-redis.js` connects to `REDIS` as a single node.
+  Point it at the master.
+
+### Upgrading from 0.11
+
+The Redis keys changed, and the two layouts do not work together. The upgrade is stop-the-world:
+
+1. Stop every server and worker of the old release.
+2. Run `npm run start:migrate-redis` (`bin/migrate-redis.js`, with `REDIS` and `REDIS_PREFIX`
+   set) once. It renames the document streams and quarantines, moves the tasks into per-org
+   queues, drops presence from the streams, rewrites the stamps of the updated-orgs index (a
+   cursor of `GET /updated/v1` stays valid) and drops the response cache. It exits with 1 if it
+   could not migrate a key. A second run finds nothing to do, and a run that broke off can be
+   run again.
+3. Start the new release. If you lowered `REDIS_MIN_MESSAGE_LIFETIME`, set it to at least 20000
+   for the servers first: with less, every reconnect to Redis closes a server's websockets.
+
+The standalone Docker image runs the migration by itself each time it starts, before y/hub. A
+`/data` volume that 0.11 wrote needs nothing else.
+
+The migration runs in place, on the single node the old release used. To move a deployment onto a
+cluster, upgrade first, let the workers compact every document (no `{prefix}:doc:*` key is left),
+and then start on the empty cluster: what is persisted lives in PostgreSQL and S3.
 
 ---
 
@@ -204,6 +356,12 @@ app.get('/auth/token', async (req, res) => {
 # Redis
 REDIS=redis://localhost:6379
 REDIS_PREFIX=yhub
+# REDIS names one node of a Redis Cluster
+# REDIS_MODE=cluster
+# REDIS names one sentinel
+# REDIS_MODE=sentinel
+# REDIS_SENTINEL_NAME=mymaster
+# REDIS_SENTINEL_PASSWORD=...
 
 # PostgreSQL
 POSTGRES=postgres://user:password@host:5432/database
@@ -297,8 +455,8 @@ send) and `SIGINT` (Ctrl-C), calling [`yhub.destroy`](API.md#yhubdestroyopts):
 Both waits are bounded by `SHUTDOWN_DRAIN_MS` (default 15 000) and run at the same time. That is an
 upper bound for slow compactions: closing the websockets takes milliseconds, and the process exits
 as soon as the running tasks are done. A task that is still running when the time is up is
-reclaimed by another worker after `REDIS_TASK_DEBOUNCE`. Pressing Ctrl-C a second time kills the
-process at once.
+claimed by another worker within twice `REDIS_TASK_DEBOUNCE`. Pressing Ctrl-C a second time
+kills the process at once.
 
 The S3 plugin deletes superseded objects 10 seconds after a compaction replaced them. Those
 pending deletes keep the process alive until they have run, so the process can stay up for that
@@ -316,5 +474,5 @@ within milliseconds, unless a hard deletion just queued S3 deletes.
   `docker stop -t 30`. An image can't set this itself.
 
 A process killed with `SIGKILL` drops its connections without a close frame. Its tasks are
-reclaimed after `REDIS_TASK_DEBOUNCE` and nothing is lost, but any pending S3 deletes are
-orphaned.
+claimed again within twice `REDIS_TASK_DEBOUNCE` and nothing is lost, but any pending S3 deletes
+are orphaned.

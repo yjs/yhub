@@ -68,9 +68,9 @@ export default {
           })
           closeClients(observers)
           writer.close()
-          await cluster.drain()
+          await cluster.purge()
         }
-        report.note('Expected linear in N; the constant is what matters. y/hub merges and encodes the batch **once per subscriber** rather than once per batch (`src/server.js:633`), so it spends CPU where it only needed to spend bandwidth. That is a constant factor, not a worse curve — but a removable one. Divide a core-second by `µs cpu per update per observer` to get the observers one server sustains per update/s.')
+        report.note('Expected linear in N; the constant is what matters. A batch is merged and encoded once (`batchFrame` in `src/server.js`). Per subscriber the server compares the subscriber\'s clock and sends the frame. Divide a core-second by `µs cpu per update per observer` to get the observers one server sustains per update/s.')
       }
     },
     {
@@ -106,9 +106,9 @@ export default {
           })
           closeClients(observers)
           writer.close()
-          await cluster.drain()
+          await cluster.purge()
         }
-        report.note('The same load as Y4.1 with every observer also emitting presence. The difference against Y4.1 is the price of presence. Merging awareness `JSON.parse`s every participant state and `JSON.stringify`s every state of the merged result, once per subscriber — where a document update is a memcpy.')
+        report.note('The same load as Y4.1 with every observer also emitting presence. The difference against Y4.1 is the price of presence. Every presence update is a write to redis and a notification (`src/redis/awareness.js`), and every subscriber is sent the states that changed since its cursor: N clients that tick together cost N writes and up to N × N states on the wire. The states are stored as json and copied into the frame, never parsed.')
       }
     },
     {
@@ -149,7 +149,7 @@ export default {
             await promise.wait(300)
           }
         }
-        report.note('Awareness alone: the batch is largest relative to the payload, and the per-subscriber JSON constant is least diluted by anything else. `cpu utilisation` is the fraction of one core the relay thread is spending purely on presence — at 100% the event loop is saturated and every other operation on that pod queues behind it.')
+        report.note('Awareness alone: the batch is largest relative to the payload, and nothing else dilutes what a presence update costs. `cpu utilisation` is the fraction of one core the relay thread is spending purely on presence — at 100% the event loop is saturated and every other operation on that pod queues behind it.')
       }
     },
     {
@@ -179,9 +179,9 @@ export default {
           })
           closeClients(observers)
           writer.close()
-          await cluster.drain()
+          await cluster.purge()
         }
-        report.note('Confirms fan-out cost partitions across pods: total CPU should stay roughly flat while per-pod CPU and the worst pod\'s event-loop delay fall with the number of servers. This is what justifies "add a server" as the remedy for the awareness cost in Y4.2 and Y4.3. Note that all pods share one Redis, and the Redis read is shared across all documents in a process (`src/stream.js:292`).')
+        report.note('Confirms fan-out cost partitions across pods: total CPU should stay roughly flat while per-pod CPU and the worst pod\'s event-loop delay fall with the number of servers. This is what justifies "add a server" as the remedy for the awareness cost in Y4.2 and Y4.3. Note that all pods share one Redis, and each pod reads a document only when a write to it was announced (`src/redis/subscriptions.js`).')
       }
     }
   ]

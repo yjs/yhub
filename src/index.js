@@ -1,13 +1,16 @@
 import * as promise from 'lib0/promise'
+import * as f from 'lib0/function'
 import * as strm from './stream.js'
 import * as p from './persistence.js'
 import * as t from './types.js'
 import * as Y from '@y/y'
 import * as object from 'lib0/object'
-import * as array from 'lib0/array'
-import * as math from 'lib0/math'
 import * as protocol from './protocol.js'
 import * as server from './server.js'
+import * as worker from './worker.js'
+import * as clock from './redis/clock.js'
+import * as global from './redis/global.js'
+import { readAwareness, encodeAwarenessUpdate } from './redis/awareness.js'
 import { createComputePool } from './compute.js'
 import { stampContentMap } from './y-utils.js'
 import { AuthPlugin } from './auth.js'
@@ -57,23 +60,9 @@ const purgeDoc = async (yhub, docRef) => {
   const [, , purgedAt] = await promise.all([
     yhub.persistence.purgeDoc(docRef),
     yhub.stream.deleteQuarantineStreams(docRef),
-    yhub.stream.getTime()
+    yhub.stream.getTime(docRef.org)
   ])
   return yhub.persistence.storeTombstonePurged(docRef, purgedAt)
-}
-
-/**
- * The clock of the last message in `messages` that changed the document (see `isContentMessage`),
- * or `base` when none did - never below `base`, which is the clock the persisted rows carry.
- *
- * @param {Array<t.Message & { redisClock: string }>} messages - in clock order
- * @param {string} base
- */
-const lastContentClock = (messages, base) => {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (t.isContentMessage(messages[i].type)) return strm.maxRedisClock(base, messages[i].redisClock)
-  }
-  return base
 }
 
 /**
@@ -103,21 +92,19 @@ export class YHub {
     this.server = /** @type {any} */ (null)
     this.computePool = createComputePool(conf.computePool)
     /**
-     * `stopped` resolves once both worker loops of this context have exited. After a stop, the
-     * leases of the running tasks are renewed until `drainUntil` (unix ms) - see `stopWorker`.
-     *
-     * @type {{ shouldRun: boolean, drainUntil: number, stopped: Promise<unknown> }}
+     * @type {worker.WorkerContext}
      */
     this._workerCtx = {
       shouldRun: false,
       drainUntil: 0,
-      stopped: promise.resolve()
+      stopped: promise.resolve(),
+      wake: f.nop
     }
     /**
-     * The tasks we are currently computing. Their lease is renewed until they are done, so they
-     * are neither reclaimed by another worker nor handed back to us by `claimTasks`.
+     * The tasks we are currently computing. Their lease is renewed until they are done, so that no
+     * visit of a worker - ours included - claims them.
      *
-     * @type {Map<string, { started: number, docRef: t.DocRef }>}
+     * @type {Map<string, { started: number, task: import('./redis/org-tasks.js').ClaimedTask }>}
      */
     this._inflight = new Map()
     /**
@@ -137,159 +124,14 @@ export class YHub {
     const ctx = (this._workerCtx = {
       shouldRun: true,
       drainUntil: 0,
-      stopped: promise.resolve()
+      stopped: promise.resolve(),
+      wake: f.nop
     })
     ctx.stopped = promise.all([
-      this._claimTasks(ctx, this.conf.worker.taskConcurrency),
-      this._renewLeases(ctx, this.conf.worker.taskTimeout ?? 30 * 60 * 1000).catch(err => log.error({ err }, 'lease renewal failed'))
+      worker.claimTasks(this, ctx, this.conf.worker.taskConcurrency),
+      worker.renewLeases(this, ctx, this.conf.worker.taskTimeout ?? 30 * 60 * 1000).catch(err => log.error({ err }, 'lease renewal failed'))
     ])
     return ctx.stopped
-  }
-
-  /**
-   * @param {{ shouldRun: boolean }} ctx
-   * @param {number} taskConcurrency
-   */
-  async _claimTasks (ctx, taskConcurrency) {
-    const inflight = this._inflight
-    // taskDebounce is the granularity at which work becomes claimable - a task enqueued now (the
-    // successor a completing compaction leaves behind) can only be claimed that much later. Poll
-    // a few times per debounce so that just missing the window costs a fraction of it, not a
-    // whole poll interval.
-    const pollInterval = math.min(1000, math.floor(this.stream.taskDebounce / 3))
-    while (ctx.shouldRun) {
-      try {
-        const free = taskConcurrency - inflight.size
-        // `claimTasks` hands us back our own in-flight tasks once they idled for longer than
-        // taskDebounce (a renewal that came too late). Don't run them a second time. Nothing is
-        // started once the worker was stopped during the claim - the drain would not cover it, and
-        // the claimed tasks are reclaimed after taskDebounce.
-        const tasks = (free > 0 ? await this.stream.claimTasks(free) : []).filter(task => ctx.shouldRun && !inflight.has(task.redisClock))
-        tasks.length && log.info({ taskCount: tasks.length }, 'picked up tasks')
-        tasks.forEach(task => {
-          const run = { started: time.getUnixTime(), docRef: task.docRef }
-          inflight.set(task.redisClock, run)
-          this._runTask(task)
-            .catch(err => log.error({ err, docRef: task.docRef }, 'error processing task'))
-            // an abandoned run must not delete the entry of the run that replaced it
-            .finally(() => inflight.get(task.redisClock) === run && inflight.delete(task.redisClock))
-        })
-        if (tasks.length === 0) {
-          await promise.wait(pollInterval)
-        }
-      } catch (err) {
-        log.error({ err }, 'error claiming tasks')
-        await promise.wait(3000)
-      }
-    }
-  }
-
-  /**
-   * Keep the lease on the tasks we are computing alive. Runs next to the claim loop so that a
-   * slow `claimTasks` or its error backoff can't starve renewals. After a stop, it keeps running
-   * while tasks are left until `ctx.drainUntil`.
-   *
-   * @param {{ shouldRun: boolean, drainUntil: number }} ctx
-   * @param {number} taskTimeout ms after which a running task is abandoned
-   */
-  async _renewLeases (ctx, taskTimeout) {
-    const inflight = this._inflight
-    const interval = math.min(1000, math.floor(this.stream.taskDebounce / 3))
-    while (ctx.shouldRun || (inflight.size > 0 && time.getUnixTime() < ctx.drainUntil)) {
-      await promise.wait(interval)
-      if (inflight.size === 0) continue
-      const now = time.getUnixTime()
-      // the compute pool kills a compute call that overruns its own taskTimeout. Getting here means
-      // the task is stuck where we can't kill it - waiting for a wedged s3 or postgres socket - or
-      // spent the time across several compute calls, so all we can do is let go: stop renewing,
-      // and the document is reclaimed by another worker after redis.taskDebounce.
-      array.from(inflight.entries()).forEach(([taskId, run]) => {
-        if (now - run.started > taskTimeout) {
-          log.error({ docRef: run.docRef, taskDurationMs: now - run.started }, 'task exceeded worker.taskTimeout, abandoning it')
-          inflight.delete(taskId)
-        }
-      })
-      const taskIds = array.from(inflight.keys())
-      if (taskIds.length === 0) continue
-      try {
-        // the reply lists the ids we still hold, but it can't tell a lost lease from a task that
-        // completed during the round trip - so there is nothing useful to report from it
-        await this.stream.renewTasks(taskIds)
-      } catch (err) {
-        log.error({ err }, 'error renewing task leases')
-      }
-    }
-  }
-
-  /**
-   * @param {t.Task & { redisClock: string }} task
-   */
-  async _runTask (task) {
-    if (task.type !== 'compact') return
-    const taskLog = log.child({ taskType: task.type, docRef: task.docRef })
-    /**
-     * @type {Error | null}
-     */
-    let taskErr = null
-    const taskTs = time.getUnixTime()
-    try {
-      this.conf.worker?.events?.taskStart?.({ docRef: task.docRef, timestamp: taskTs })
-      taskLog.info('task started')
-      // cheap pre-check: pull the stream and the persisted clock (no ydoc blobs, no S3) so
-      // we can skip the expensive fetch+merge when there is nothing new to persist. only
-      // content messages change the document and advance its clock.
-      const [cachedMessages, persisted] = await promise.all([
-        this.stream.getMessages([{ docRef: task.docRef, clock: '0' }]).then(ms => ms[0] || { messages: [], lastClock: '0' }),
-        this.persistence.retrieveDoc(task.docRef, {})
-      ])
-      const lastClock = lastContentClock(cachedMessages.messages, persisted.lastClock)
-      // before any trim: the org's last change must not leave the stream before it reached the
-      // global org index - this repairs a batch of `markOrgUpdated` that a crashed process lost.
-      // Not awaited: redis runs the commands of this client in the order they were sent, so the
-      // write is ahead of every trim below.
-      lastClock !== '0' && strm.writeOrgsUpdated(this.stream, new Map([[task.docRef.org, strm.redisClockToMs(lastClock)]])).catch(err => taskLog.error({ err }, 'error writing updated org'))
-      // a hard-deleted document is never persisted again - its content is thrown away and its
-      // stream trimmed down to nothing. `store` refuses it regardless (that guard is what
-      // closes the race against a merge that is already running); skipping here only
-      // avoids doing the work. A soft-deleted document compacts normally, so whatever is on
-      // the stream is persisted before it is trimmed away.
-      if (persisted.tombstone?.hard || !strm.isSmallerRedisClock(persisted.lastClock, lastClock)) {
-        taskLog.debug('nothing to compact, trimming only')
-        // a hard-deleted document drains in this one pass: with maxAgeMs 0 the lua trims
-        // everything, finds the stream empty, DELs the key and the task is already acked.
-        // Safe because a task is only claimed after taskDebounce, long after every
-        // subscriber has seen the kick that was added when the document was deleted.
-        await this.stream.trimMessages(task.docRef, strm.maxRedisClock(persisted.lastClock, cachedMessages.lastClock), persisted.tombstone?.hard ? 0 : this.stream.minMessageLifetime, task.redisClock)
-        taskLog.info('task completed (trim only)')
-        return
-      }
-      // there is new content: fetch + merge the ydoc, reusing the stream we already pulled
-      const d = await this.getDoc(task.docRef, { gc: true, nongc: true, contentmap: true, contentids: true, references: true }, { cachedMessages })
-      // re-check what the pre-check established, now that the slow merge is done: another worker
-      // may have persisted this exact clock while we were computing. `store` would then be
-      // skipped by ON CONFLICT while `deleteReferences` still deletes that row - the only copy of
-      // the document. There is nothing new to write in that case, so only trim.
-      if (!strm.isSmallerRedisClock(d.lastPersistedClock, d.lastClock)) {
-        taskLog.warn('another worker persisted this document while we were computing, trimming only')
-        await this.stream.trimMessages(task.docRef, d.streamClock, this.stream.minMessageLifetime, task.redisClock)
-        return
-      }
-      this.conf.worker?.events?.docUpdate?.(object.assign({}, d, { references: null, docRef: task.docRef }))
-      // the row is keyed by `lastClock`, the last content message: trailing awareness must not
-      // move `created`, which the updated-documents listing reports as the document's last
-      // change. The trim uses `streamClock`, the stream's last entry - that awareness has to go too.
-      await this.persistence.store(task.docRef, d)
-      await promise.all([
-        this.persistence.deleteReferences(d.references),
-        this.stream.trimMessages(task.docRef, d.streamClock, this.stream.minMessageLifetime, task.redisClock)
-      ])
-      taskLog.info({ gcDocSize: d.gcDoc?.byteLength, nongcDocSize: d.nongcDoc?.byteLength, refsDeleted: d.references?.length ?? 0 }, 'task completed')
-    } catch (e) {
-      taskErr = /** @type {Error} */ (e)
-      throw e
-    } finally {
-      this.conf.worker?.events?.taskComplete?.({ docRef: task.docRef, duration: time.getUnixTime() - taskTs, error: taskErr })
-    }
   }
 
   /**
@@ -304,6 +146,7 @@ export class YHub {
   stopWorker ({ drainMs = 0 } = {}) {
     this._workerCtx.shouldRun = false
     this._workerCtx.drainUntil = time.getUnixTime() + drainMs
+    this._workerCtx.wake()
     return this._workerCtx.stopped
   }
 
@@ -340,29 +183,32 @@ export class YHub {
    * @param {Include} includeContent
    * @param {object} opts
    * @param {boolean} [opts.gcOnMerge] whether to gc when merging updates. (default: true)
-   * @param {{ messages: Array<t.Message & { redisClock: string }>, lastClock: string }} [opts.cachedMessages] pre-fetched stream messages, to avoid pulling the redis stream again
+   * @param {{ messages: Array<strm.StreamMessage>, lastClock: string }} [opts.cachedMessages] pre-fetched stream messages, to avoid pulling the redis stream again
    * @return {Promise<t.DocTable<Include>>}
    */
   async getDoc (docRef, includeContent, { gcOnMerge = true, cachedMessages: prefetched } = {}) {
-    const [persistedDoc, cachedMessages] = await promise.all([
+    const [persistedDoc, cachedMessages, presence] = await promise.all([
       this.persistence.retrieveDoc(docRef, object.assign({}, includeContent, { contentids: /** @type {const} */ (true) })),
-      prefetched ?? this.stream.getMessages([{ docRef, clock: '0' }]).then(ms => ms[0] || { messages: [], lastClock: '0' })
+      prefetched ?? strm.readMessages(this.stream, docRef, '0'),
+      includeContent.awareness ? readAwareness(this.stream, docRef) : null
     ])
     const gcDoc = persistedDoc.gcDoc
     const nongcDoc = persistedDoc.nongcDoc
     const contentmap = persistedDoc.contentmap?.map(Y.decodeContentMap)
     const contentids = /** @type {Array<Uint8Array>} */ (persistedDoc.contentids).map(Y.decodeContentIds)
     const references = persistedDoc.references
-    const awareness = /** @type {t.IfHasConf<Include, 'awareness', Uint8Array<ArrayBuffer>>} */ (includeContent.awareness ? protocol.mergeAwarenessUpdates(cachedMessages.messages.filter(m => m.type === 'awareness:v1').map(m => m.update)) : null)
+    // the clients that are present, as an awareness message, and the stamp a subscriber goes on from
+    const awareness = /** @type {t.IfHasConf<Include, 'awareness', Uint8Array<ArrayBuffer>>} */ (presence && protocol.encodeAwarenessMessage(encodeAwarenessUpdate(presence.entries)))
+    const awarenessClock = /** @type {t.IfHasConf<Include, 'awareness', number>} */ (presence && presence.head)
     // `streamClock` is the last stream entry read, of any type - where a subscriber resumes.
     // `lastClock` is the last message that changed the document - what compaction persists at
-    // and what the updated-documents listing reports; awareness after it doesn't count.
-    const streamClock = strm.maxRedisClock(persistedDoc.lastClock, cachedMessages.lastClock)
-    const lastClock = lastContentClock(cachedMessages.messages, persistedDoc.lastClock)
+    // and what the updated-documents listing reports; an auth check after it doesn't count.
+    const streamClock = clock.maxRedisClock(persistedDoc.lastClock, cachedMessages.lastClock)
+    const lastClock = strm.lastContentClock(cachedMessages.messages, persistedDoc.lastClock)
     const mergedContentIds = Y.mergeContentIds(contentids)
     cachedMessages.messages.forEach(m => {
       // only add update messages that are newer that what we currently know
-      if (t.$updateMessage.check(m) && strm.isSmallerRedisClock(persistedDoc.lastClock, m.redisClock)) {
+      if (t.$updateMessage.check(m) && clock.isSmallerRedisClock(persistedDoc.lastClock, m.redisClock)) {
         const msgContentmap = Y.decodeContentMap(m.contentmap)
         // attributions can only be assigned once. Filter out "known" attributions
         const mcontentmap = Y.excludeContentMap(msgContentmap, mergedContentIds)
@@ -383,7 +229,7 @@ export class YHub {
         nongcDoc?.push(update)
         // the message says who, the stream says when: an id is attributed to the time of the
         // message that brought it first
-        contentmap?.push(stampContentMap(mcontentmap, strm.redisClockToMs(m.redisClock)))
+        contentmap?.push(stampContentMap(mcontentmap, clock.redisClockToMs(m.redisClock)))
         contentids.push(mcontentids)
       }
     })
@@ -411,6 +257,7 @@ export class YHub {
       tombstone: persistedDoc.tombstone,
       references,
       awareness,
+      awarenessClock,
       authChecks: cachedMessages.messages.filter(m => t.$authCheckMessage.check(m))
     }
   }
@@ -509,7 +356,7 @@ export class YHub {
     // postgres first: it is the durable record, and every step after it is idempotent and
     // re-derivable from it. The other order would let a crash leave a kick that is trimmed away
     // minutes later, silently undeleting the document with nothing left to heal from.
-    const tombstone = await this.persistence.storeTombstone(docRef, { deletedAt: await this.stream.getTime(), hard, by })
+    const tombstone = await this.persistence.storeTombstone(docRef, { deletedAt: await this.stream.getTime(docRef.org), hard, by })
     // both only have to happen after the tombstone commits - clearing the stream so a hard
     // deletion keeps nothing, and dropping cached responses because a cache hit never reaches
     // `getDoc` and would otherwise keep serving what was computed moments ago
@@ -574,7 +421,7 @@ export class YHub {
    * @param {{ by?: string }} attributions
    */
   async unsafePersistDoc (docRef, ydoc, { by }) {
-    const ms = await this.stream.getTime()
+    const ms = await this.stream.getTime(docRef.org)
     const lastClock = `${ms}-0`
     const contentids = Y.createContentIdsFromUpdate(ydoc)
     /**
@@ -592,7 +439,7 @@ export class YHub {
     const contentmap = Y.createContentMapFromContentIds(contentids, insertAttrs, deleteAttrs)
     await this.persistence.store(docRef, { lastClock, gcDoc: ydoc, nongcDoc: ydoc, contentids: Y.encodeContentIds(contentids), contentmap: Y.encodeContentMap(contentmap) })
     // written right away: there is no stream message the worker's repair could pick up later
-    await strm.writeOrgsUpdated(this.stream, new Map([[docRef.org, ms]]))
+    await global.writeOrgsUpdated(this.stream, new Map([[docRef.org, ms]]))
   }
 
   /**

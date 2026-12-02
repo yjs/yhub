@@ -3,6 +3,7 @@ import * as promise from 'lib0/promise'
 import { WebSocket } from 'ws'
 import { WebsocketProvider } from '@y/websocket'
 import config from './config.js'
+import { org } from './cluster.js'
 import { RawClient, updateFrame } from './client.js'
 import { makeBatchUpdate } from './fixtures.js'
 
@@ -32,7 +33,7 @@ const WsPolyfill = /** @type {any} */ (class extends WebSocket {
  */
 const realClient = docid => {
   const ydoc = new Y.Doc({ guid: docid })
-  const provider = new WebsocketProvider(`ws://localhost:${config.hub.basePort}/api/ws/v1/${config.hub.org}`, docid, ydoc, {
+  const provider = new WebsocketProvider(`ws://localhost:${config.hub.basePort}/api/ws/v1/${org}`, docid, ydoc, {
     WebSocketPolyfill: WsPolyfill,
     socketTimeout: 1000_000,
     disableBc: true,
@@ -98,6 +99,5 @@ export const verifyHarness = async (cluster, row) => {
   ;[a, b].forEach(c => { c.provider.destroy(); c.ydoc.destroy() })
   rawObserver.close()
   rawWriter.close()
-  await cluster.drain(60000)
   return converged
 }

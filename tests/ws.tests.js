@@ -9,6 +9,9 @@ import * as protocol from '../src/protocol.js'
 import { WSUser, wsCloseDocDeleted } from '../src/server.js'
 import { mergeUpdates, createContentMap } from '../src/y-utils.js'
 import { normalizeDocumentPermissions } from '../src/permissions.js'
+import { writeAwareness, removeAwareness, readAwareness } from '../src/redis/awareness.js'
+import * as keys from '../src/redis/keys.js'
+import { outdatedTimeout } from '@y/protocols/awareness'
 import { createAuthPlugin } from '@y/hub'
 
 const keepAlivePort = utils.testHubPort(10)
@@ -42,7 +45,6 @@ const smallDocHub = await utils.createTestHub({
  * @param {t.TestCase} tc
  */
 export const testSyncAndCleanup = async tc => {
-  const removedAfterXTimeouts = 6 // always needs min 2x of minMessageLifetime
   const { createWsClient, yhub, defaultStream, defaultDocRef } = await utils.createTestCase(tc)
   const redisClient = yhub.stream.redis
   const { ydoc: doc1 } = createWsClient({ syncAwareness: false })
@@ -63,9 +65,12 @@ export const testSyncAndCleanup = async tc => {
   await utils.waitDocsSynced(doc1, doc3)
   t.info('docs synced (2)')
   t.assert(doc3.get().getAttr('a') === 1)
-  await promise.wait(yhub.stream.minMessageLifetime * removedAfterXTimeouts + 3000)
+  // the worker compacts the stream, and trims it away once its entries are older than
+  // minMessageLifetime
+  const trimmed = () => promise.untilAsync(async () => await redisClient.exists(defaultStream) === 0, yhub.stream.minMessageLifetime * 3, 100)
+  await trimmed()
   const docStreamExists = await redisClient.exists(defaultStream)
-  const workerLen = await redisClient.xLen(yhub.stream.workerStreamName)
+  const workerLen = (await utils.taskEntries()).length
   console.log({ docStreamExists, docStreamExistsBefore, workerLen })
   t.assert(!docStreamExists && docStreamExistsBefore)
   if (workerLen !== 0) {
@@ -82,8 +87,9 @@ export const testSyncAndCleanup = async tc => {
   t.info('doc retrieved')
   // now write another updates that the worker will collect
   doc1.get().setAttr('a', 2)
-  await promise.wait(yhub.stream.minMessageLifetime * removedAfterXTimeouts)
+  await utils.waitDocsSynced(doc1, doc2)
   t.assert(doc2.get().getAttr('a') === 2)
+  await trimmed()
   const { references: references2 } = await yhub.getDoc(defaultDocRef, { references: true, gc: true })
   t.info('map retrieved')
   // should delete old references
@@ -91,73 +97,92 @@ export const testSyncAndCleanup = async tc => {
 }
 
 /**
- * A disconnect awareness update (state=null) seeded in the Redis stream must be
- * delivered to a freshly connecting client. Previously `mergeAwarenessUpdates`
- * encoded from `aw.states.keys()`, which dropped removed clients on the floor and
- * left ghost cursors on receiving pods.
+ * An awareness update of one entry, in the y-protocols format.
+ *
+ * @param {number} clientid
+ * @param {number} clock
+ * @param {any} state
+ */
+const encodeOneEntry = (clientid, clock, state) => encoding.encode(encoder => {
+  encoding.writeVarUint(encoder, 1)
+  encoding.writeVarUint(encoder, clientid)
+  encoding.writeVarUint(encoder, clock)
+  encoding.writeVarString(encoder, JSON.stringify(state))
+})
+
+/**
+ * A connecting client is sent the clients that are present, each stamped with the userid of
+ * whoever wrote its state - and not the ones that left. A client that leaves afterwards is
+ * removed from the connected client: its server pulls the removal.
  *
  * @param {t.TestCase} tc
  */
-export const testAwarenessDisconnectDeliveredOnConnect = async tc => {
+export const testAwarenessOnConnect = async tc => {
   const { createWsClient, yhub, defaultDocRef } = await utils.createTestCase(tc)
-  const fakeClientid = 0xfeed
-  /**
-   * @param {number} clientid
-   * @param {number} clock
-   * @param {any} state
-   */
-  const encodeOneEntry = (clientid, clock, state) => encoding.encode(encoder => {
-    encoding.writeVarUint(encoder, 1)
-    encoding.writeVarUint(encoder, clientid)
-    encoding.writeVarUint(encoder, clock)
-    encoding.writeVarString(encoder, JSON.stringify(state))
-  })
-  // fake client appears with a state, then disconnects
-  await yhub.stream.addMessage(defaultDocRef, { type: 'awareness:v1', update: encodeOneEntry(fakeClientid, 1, { user: 'alice' }) })
-  await yhub.stream.addMessage(defaultDocRef, { type: 'awareness:v1', update: encodeOneEntry(fakeClientid, 2, null) })
+  const gone = 0xfeed
+  const present = 0xbeef
+  await writeAwareness(yhub.stream, defaultDocRef, encodeOneEntry(gone, 1, { user: 'alice' }), 'alice-id')
+  await writeAwareness(yhub.stream, defaultDocRef, encodeOneEntry(gone, 2, null), 'alice-id')
+  // `userid` is reserved: the client's own value is overwritten
+  await writeAwareness(yhub.stream, defaultDocRef, encodeOneEntry(present, 1, { user: 'bob', userid: 'mallory' }), 'bob-id')
 
   const { provider } = await createWsClient({ waitForSync: true })
-  await promise.wait(200) // give the awareness snapshot a moment to be applied
+  await promise.until(5000, () => provider.awareness.states.has(present))
+  t.compare(provider.awareness.states.get(present), { user: 'bob', userid: 'bob-id' })
+  t.assert(!provider.awareness.states.has(gone) && !provider.awareness.meta.has(gone), 'a client that left is not part of the snapshot')
 
-  t.assert(!provider.awareness.states.has(fakeClientid), 'disconnected client absent from awareness.states')
-  const meta = provider.awareness.meta.get(fakeClientid)
-  t.assert(meta?.clock === 2, 'disconnect recorded in awareness.meta with preserved clock')
+  await removeAwareness(yhub.stream, defaultDocRef, present)
+  await promise.until(5000, () => !provider.awareness.states.has(present))
+  t.assert(provider.awareness.meta.get(present)?.clock === 2, 'removed with the stored clock + 1')
 }
 
 /**
- * A document that only ever receives awareness messages must NOT be persisted. Awareness carries
- * no document content, so it must not advance the compaction guard (which compares the clock of
- * the last content message, not the awareness-inclusive `streamClock`). The stream is still trimmed and
- * cleaned up once the awareness entries age past `minMessageLifetime`.
+ * The accept rule of y-protocols runs in redis: an echo - the same clock again - changes nothing
+ * and is not announced, and a state that is not a json object is stored as an empty object.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testAwarenessAcceptRule = async tc => {
+  const { yhub, defaultDocRef } = await utils.createTestCase(tc)
+  const cid = 0xfeed
+  await writeAwareness(yhub.stream, defaultDocRef, encodeOneEntry(cid, 3, { user: 'alice' }), 'a')
+  const first = await readAwareness(yhub.stream, defaultDocRef)
+  t.compare(first.entries.map(e => [e.clientid, e.clock, JSON.parse(e.state)]), [[cid, 3, { user: 'alice', userid: 'a' }]])
+  await writeAwareness(yhub.stream, defaultDocRef, encodeOneEntry(cid, 3, { user: 'echo' }), 'b')
+  await writeAwareness(yhub.stream, defaultDocRef, encodeOneEntry(cid, 2, { user: 'old' }), 'b')
+  const echoed = await readAwareness(yhub.stream, defaultDocRef)
+  t.assert(echoed.head === first.head, 'an echo and a lower clock change nothing')
+  t.compare((await readAwareness(yhub.stream, defaultDocRef, first.head)).entries, [], 'nothing changed after the head')
+  await writeAwareness(yhub.stream, defaultDocRef, encodeOneEntry(cid, 4, 'online'), 'b')
+  const replaced = await readAwareness(yhub.stream, defaultDocRef, first.head)
+  t.compare(replaced.entries.map(e => [e.clock, JSON.parse(e.state)]), [[4, { userid: 'b' }]], 'a state that is not an object is stored as an empty object')
+  t.assert(replaced.head > first.head && replaced.entries[0].stamp === replaced.head, 'stamps increase')
+  // the same clock with null over non-null is accepted
+  await writeAwareness(yhub.stream, defaultDocRef, encodeOneEntry(cid, 4, null), 'b')
+  t.compare((await readAwareness(yhub.stream, defaultDocRef)).entries, [], 'removed: the full state drops it')
+  t.compare((await readAwareness(yhub.stream, defaultDocRef, replaced.head)).entries.map(e => e.state), ['null'], 'a delta carries the removal')
+  // nothing is stored for a client that is not present
+  await removeAwareness(yhub.stream, defaultDocRef, 0xdead)
+  t.compare((await readAwareness(yhub.stream, defaultDocRef, 0)).entries.map(e => e.clientid), [cid])
+}
+
+/**
+ * Awareness is not on the document stream: a document that only ever receives presence creates
+ * neither a stream nor a compact task, and its awareness expires by itself.
  *
  * @param {t.TestCase} tc
  */
 export const testAwarenessOnlyDoesNotPersist = async tc => {
   const { yhub, defaultDocRef, defaultStream } = await utils.createTestCase(tc)
-  /**
-   * @param {number} clientid
-   * @param {number} clock
-   * @param {any} state
-   */
-  const encodeOneEntry = (clientid, clock, state) => encoding.encode(encoder => {
-    encoding.writeVarUint(encoder, 1)
-    encoding.writeVarUint(encoder, clientid)
-    encoding.writeVarUint(encoder, clock)
-    encoding.writeVarString(encoder, JSON.stringify(state))
-  })
-  t.info('seeding the stream with awareness-only messages (schedules a compact task)')
-  await yhub.stream.addMessage(defaultDocRef, { type: 'awareness:v1', update: encodeOneEntry(0xc0ffee, 1, { user: 'alice' }) })
-  await yhub.stream.addMessage(defaultDocRef, { type: 'awareness:v1', update: encodeOneEntry(0xc0ffee, 2, { user: 'alice', typing: true }) })
-
-  t.info('waiting for compaction to run and the stream to be cleaned up')
-  await utils.waitTasksProcessed(yhub)
-
-  t.info('asserting nothing was persisted and the stream was trimmed away')
+  await writeAwareness(yhub.stream, defaultDocRef, encodeOneEntry(0xc0ffee, 1, { user: 'alice' }), null)
+  await writeAwareness(yhub.stream, defaultDocRef, encodeOneEntry(0xc0ffee, 2, { user: 'alice', typing: true }), null)
+  t.assert(await yhub.stream.redis.exists(defaultStream) === 0, 'no stream')
+  t.assert(await utils.findTask(defaultDocRef) === undefined, 'no compact task')
+  const ttl = await yhub.stream.redis.pTTL(keys.encodeAwarenessKey(defaultDocRef, yhub.stream.prefix))
+  t.assert(ttl > 0 && ttl <= outdatedTimeout, 'the awareness expires with outdatedTimeout')
+  t.compare((await readAwareness(yhub.stream, defaultDocRef)).entries.map(e => JSON.parse(e.state)), [{ user: 'alice', typing: true, userid: null }], 'an anonymous writer is stamped with userid null')
   const persisted = await yhub.persistence.retrieveDoc(defaultDocRef, { gc: true })
-  t.assert(persisted.lastClock === '0', 'awareness-only document must not be persisted')
-  t.assert(persisted.gcDoc.length === 0, 'no gc doc assets should exist for an awareness-only document')
-  const streamExists = await yhub.stream.redis.exists(defaultStream)
-  t.assert(!streamExists, 'awareness-only stream should be trimmed and deleted (no persist, no infinite re-enqueue)')
+  t.assert(persisted.lastClock === '0' && persisted.gcDoc.length === 0, 'nothing is persisted')
 }
 
 /**
@@ -259,9 +284,8 @@ export const testEmptyBranchIsRejected = async tc => {
 }
 
 /**
- * A stream batch is encoded once: every connection it is fanned out to is sent the identical frame
- * object, so the ydoc and awareness merges don't run per connection. The awareness read gate stays
- * per connection.
+ * A batch is encoded once: every connection it is fanned out to is sent the identical frame
+ * object, so the merge doesn't run per connection. The awareness read gate stays per connection.
  *
  * @param {t.TestCase} tc
  */
@@ -288,24 +312,21 @@ export const testStreamBatchEncodedOnce = async tc => {
   const sv = Y.encodeStateVector(ydoc)
   ydoc.get().setAttr('b', 2)
   const u2 = Y.encodeStateAsUpdate(ydoc, sv)
-  const aw = encoding.encode(encoder => {
-    encoding.writeVarUint(encoder, 1)
-    encoding.writeVarUint(encoder, 0xfeed)
-    encoding.writeVarUint(encoder, 1)
-    encoding.writeVarString(encoder, JSON.stringify({ user: 'alice' }))
-  })
   const ms = /** @type {Array<any>} */ ([
     { type: 'ydoc:update:v1', update: u1, contentmap: new Uint8Array(), redisClock: '1-0' },
-    { type: 'ydoc:update:v1', update: u2, contentmap: new Uint8Array(), redisClock: '2-0' },
-    { type: 'awareness:v1', update: aw, redisClock: '3-0' }
+    { type: 'ydoc:update:v1', update: u2, contentmap: new Uint8Array(), redisClock: '2-0' }
   ])
-  ;[a, b, c].forEach(({ user }) => user.onStreamMessage(defaultDocRef, ms))
+  const entries = [{ clientid: 0xfeed, clock: 1, state: JSON.stringify({ user: 'alice' }), stamp: 1 }]
+  ;[a, b, c].forEach(({ user }) => {
+    user.onStreamMessage(defaultDocRef, ms)
+    user.onAwareness(defaultDocRef, entries)
+  })
   t.assert(a.sent.length === 2 && b.sent.length === 2, 'awareness readers get the sync and the awareness frame')
   t.assert(c.sent.length === 1, 'presence is gated per connection')
   t.assert(a.sent[0] === b.sent[0] && a.sent[0] === c.sent[0], 'one sync frame per batch')
   t.assert(a.sent[1] === b.sent[1], 'one awareness frame per batch')
   t.compare(a.sent[0], protocol.encodeSyncUpdate(mergeUpdates(false, [u1, u2])))
-  t.compare(a.sent[1], protocol.mergeAwarenessUpdates([aw]))
+  t.compare(a.sent[1], protocol.encodeAwarenessMessage(encodeOneEntry(0xfeed, 1, { user: 'alice' })))
   t.info('a single ydoc update is relayed unmerged')
   a.user.onStreamMessage(defaultDocRef, [ms[0]])
   t.compare(a.sent[2], protocol.encodeSyncUpdate(u1))
@@ -458,13 +479,14 @@ export const testMessagesBeforeSyncStep1Ignored = async tc => {
   ws.on('message', () => { received++ })
   ws.on('open', () => {
     ws.send(protocol.encodeSyncUpdate(Y.encodeStateAsUpdate(doc)))
-    ws.send(encoding.encode(encoder => protocol.writeAwarenessUpdate(encoder, protocol.encodeAwarenessUserDisconnected(doc.clientID, 0))))
+    ws.send(protocol.encodeAwarenessMessage(encodeOneEntry(doc.clientID, 1, { user: 'early' })))
     ws.send(utils.syncStep1)
   })
   // the socket delivers in order: once the sync step 1 is answered, the messages before it were read
   await promise.until(5000, () => received > 0)
   const messages = (await yhub.stream.getMessages([{ docRef: defaultDocRef, clock: '0' }]))[0]?.messages ?? []
   t.assert(messages.length === 0, 'nothing reached the stream')
+  t.compare((await readAwareness(yhub.stream, defaultDocRef, 0)).entries, [], 'nor the awareness')
   ws.close()
   doc.destroy()
 }
@@ -593,18 +615,13 @@ export const testBackpressureCloseDoesNotLeakSubscription = async tc => {
   const update = Y.encodeStateAsUpdate(doc)
   await yhub.stream.addMessage(defaultDocRef, { type: 'ydoc:update:v1', update, contentmap: createContentMap(Y.createContentIdsFromUpdate(update), 'user1', []) })
   // sent after the document's sync step 2, which fills the buffer - this send is dropped
-  const awareness = encoding.encode(encoder => {
-    encoding.writeVarUint(encoder, 1)
-    encoding.writeVarUint(encoder, 0xfeed)
-    encoding.writeVarUint(encoder, 1)
-    encoding.writeVarString(encoder, JSON.stringify({ user: 'alice' }))
-  })
-  await yhub.stream.addMessage(defaultDocRef, { type: 'awareness:v1', update: awareness })
+  await writeAwareness(yhub.stream, defaultDocRef, encodeOneEntry(0xfeed, 1, { user: 'alice' }), null)
   const ws = new WebSocket(`${utils.wsUrlFromPort(smallDocPort)}/${defaultDocRef.docid}`)
   const closed = promise.create(resolve => ws.once('close', resolve))
   ws.on('open', () => ws.send(utils.syncStep1))
   // the close frame queues behind the full buffer - the client doesn't reliably see 1013
   await closed
-  t.assert(smallDocHub.stream.subUpdates.size === 0, 'no subscription left behind')
+  await promise.wait(50)
+  t.assert(smallDocHub.stream.subscriptions.docs.size === 0, 'no subscription left behind')
   doc.destroy()
 }

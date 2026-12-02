@@ -130,7 +130,7 @@ export default {
       run: async ({ report }) => {
         report.row(await scenario({ tag: 'y62a', users, docs: 1, docSize, awareness: false }))
         report.row(await scenario({ tag: 'y62b', users, docs: 1, docSize, awareness: true }))
-        report.note('**A yhub bug this benchmark surfaced, since fixed.** With a *single* worker and plenty of disk, compactions here failed with `duplicate key value violates unique constraint`: `taskDebounce` is the `XAUTOCLAIM` min-idle-time, and `claimTasks` reclaimed using the worker\'s own consumer name with no guard against tasks it was already running, so a compaction outliving `taskDebounce` was handed straight back to the same worker and ran twice concurrently. Under 500 connected clients a 4 MB compaction easily exceeds 10s. The worker now renews the lease of the tasks it is running and skips claims for tasks already in flight (`Stream.renewTasks`, `src/index.js`), so `taskDebounce` no longer has to exceed worst-case compaction time.\n\nThe concentrated case, and the hard one. Everything is `messages × subscribers`, every joiner independently fetches, merges and scans the same document, and the awareness row adds a JSON round-trip per participant state per subscriber on top. The gap between the two rows is the price of presence on a large shared document.')
+        report.note('**A yhub bug this benchmark surfaced, since fixed.** With a *single* worker and plenty of disk, compactions here failed with `duplicate key value violates unique constraint`: `taskDebounce` was the `XAUTOCLAIM` min-idle-time, and `claimTasks` reclaimed using the worker\'s own consumer name with no guard against tasks it was already running, so a compaction outliving `taskDebounce` was handed straight back to the same worker and ran twice concurrently. Under 500 connected clients a 4 MB compaction easily exceeds 10s. The worker now renews the lease of the tasks it is running and skips claims for tasks already in flight (`renewLeases` and `claimTasks` in `src/worker.js`), so `taskDebounce` no longer has to exceed worst-case compaction time.\n\nThe concentrated case, and the hard one. Everything is `messages × subscribers`, every joiner independently fetches, merges and scans the same document, and the awareness row adds a write to redis per presence update, and the changed states sent to every subscriber, on top. The gap between the two rows is the price of presence on a large shared document.')
       }
     },
     {
@@ -195,7 +195,7 @@ export default {
           's3 puts': m.worker.s3.puts,
           's3 written (MB)': m.worker.s3.putBytes / MB,
           'write amplification': (m.worker.s3.putBytes / MB) / totalWrittenMB,
-          'streamLen max': await cluster.streamLen({ org: config.hub.org, docid: 'y66-0' }),
+          'streamLen max': await cluster.streamLen({ docid: 'y66-0' }),
           drained: drained ? 'yes' : 'no'
         })
         closeClients(writers)

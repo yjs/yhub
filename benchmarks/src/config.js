@@ -7,11 +7,11 @@ import * as number from 'lib0/number'
  *
  * Defaults measure **20 MB documents and up to 1500 clients**. Those two axes
  * have different limits and are capped separately: connecting and observing
- * scale to 1500 cheaply, while anything that ships a whole document per client
- * is bounded by RAM (`joinStormMax`, `rampMax`) and anything that seeds a
- * document per user is bounded by time (`scenario.docSize`). Raising `scale` is
- * the normal way to use this suite; everything else is a knob you turn when
- * chasing a specific question.
+ * scale to 1500 cheaply, while anything that ships a whole document, or every
+ * client's flush, to each client is bounded by RAM (`joinStormMax`, `rampMax`,
+ * `flushStormMax`) and anything that seeds a document per user is bounded by
+ * time (`scenario.docSize`). Raising `scale` is the normal way to use this
+ * suite; everything else is a knob you turn when chasing a specific question.
  */
 
 const mb = 1024 * 1024
@@ -50,21 +50,26 @@ export const config = {
     /**
      * ms before a worker claims a compaction task. Production default: 120000.
      *
-     * This is the `XAUTOCLAIM` min-idle-time. It used to double as a hard limit
-     * on compaction time — a compaction that outlived it was handed straight
-     * back to its own worker and ran twice (measured: a 4 MB document under 500
-     * clients produced 6 task starts and 2 duplicate-key errors at
-     * `taskDebounce: 10000`). Workers now renew the lease of the tasks they are
-     * running (`Stream.renewTasks`), so the value no longer has to exceed
-     * worst-case compaction time; it only bounds how long a *crashed* worker's
-     * task stays parked.
+     * This is the idle time after which a visit to an org's queue claims a
+     * task. It used to double as a hard limit on compaction time — a
+     * compaction that outlived it was handed straight back to its own worker
+     * and ran twice (measured: a 4 MB document under 500 clients produced 6
+     * task starts and 2 duplicate-key errors at `taskDebounce: 10000`). Workers
+     * now renew the lease of the tasks they are running (`renewLeases` in
+     * `src/worker.js`), so the value no longer has to exceed worst-case
+     * compaction time; it only bounds how long a *crashed* worker's task stays
+     * parked.
      *
      * 30s is kept as the baseline: short enough that benchmarks still observe
      * compaction happening.
      */
     taskDebounce: 30000,
-    /** ms an update stays in the Redis stream before it may be trimmed. Production default: 60000 */
-    minMessageLifetime: 3000,
+    /*
+     * `minMessageLifetime` is not set: the hubs run with y/hub's default of 60 s. That is longer
+     * than `taskDebounce` here, so a document is compacted after 30 s and its stream is emptied
+     * by a second task, which only trims, after 60 s. `Cluster.drain()` waits for that second
+     * one, about 65 s after the last write.
+     */
     /** seconds of API response caching. Kept low so read benchmarks measure work, not a cache hit. */
     cacheTtl: 1,
     /** compaction tasks a worker runs in parallel. `bin/yhub.js` ships 5. */
@@ -77,7 +82,10 @@ export const config = {
     servers: 1,
     /** worker processes to fork. Y6.5 overrides this. */
     workers: 1,
-    /** org name used for every document the suite creates */
+    /**
+     * Every benchmark runs in an org of its own, named `<org>-<benchmark id>` (`bench-y2.4`), so
+     * that what it leaves behind can be purged as a whole and never reaches the next one.
+     */
     org: 'bench'
   },
 
@@ -88,21 +96,22 @@ export const config = {
     /**
      * Y2.1-Y2.5: concurrent connections.
      *
-     * Connections themselves are cheap — ~0.10 MB of server RSS each (Y2.2), so
-     * 1500 is ~150 MB and the limit is nowhere near here.
+     * Connections themselves are cheap — 1500 of them on one document raise the
+     * server's RSS by a megabyte or two (Y2.2), so the limit is nowhere near here.
      */
     connections: [1, 10, 100, 500, 1500],
     /**
      * Y2.4 only: the largest *simultaneous* join of a sized document.
      *
      * This is the one thing that does not scale with the rest. Y2.4 measures
-     * `3.49 MB` of peak server RSS per concurrent joiner per MB of document, so
-     * 150 joiners on a 20 MB document is already ~10 GB — and the load generator
+     * about 2 MB of peak server RSS per concurrent joiner per MB of document, so
+     * 100 joiners on a 20 MB document is already ~4 GB — and the load generator
      * holds a copy of each in-flight document too. Above this, joins have to be
      * ramped, which is what Y2.5 measures. Raising it past what RAM allows does
-     * not produce a bigger number, it produces a swap storm.
+     * not produce a bigger number, it produces a swap storm — or, without swap,
+     * the stop described at `run.memoryFloorMB`.
      */
-    joinStormMax: 150,
+    joinStormMax: 100,
     /**
      * Y2.5 only: the largest *ramped* join population.
      *
@@ -113,7 +122,7 @@ export const config = {
      * finishing. The sweep's purpose is finding where `achieved` falls below
      * `target`, which does not need a large population.
      */
-    rampMax: 300,
+    rampMax: 200,
     /** Y2.4-Y2.6, Y6: document sizes to sync */
     docSizes: [0, 4 * mb, 20 * mb],
     /** Y1: document sizes for the pure-CPU primitives */
@@ -123,12 +132,11 @@ export const config = {
     /**
      * Y1.5, Y4.1-Y4.3: subscribers / present users.
      *
-     * Fan-out of document updates is ~12 µs of marginal server CPU per delivery,
-     * so 1500 observers at one edit per second is a couple of percent of a core.
-     * Presence is the expensive one and does **not** scale linearly: every tick
-     * sends each of N subscribers a merge of N states, so cost trends toward N².
-     * Measured at 1 Hz with a realistic payload: 11% of a core at N=100, 135% at
-     * N=500, 220% at N=1500. Extrapolating from small N understates it ~3×.
+     * Fan-out of document updates is ~5 µs of marginal server CPU per delivery,
+     * so 1500 observers at one edit per second is about one percent of a core.
+     * Presence costs more per message — every update is a write to redis, and
+     * every subscriber is sent the states that changed. Measured at 1 Hz with a
+     * realistic payload: 1% of a core at N=100, 4% at N=500, 10% at N=1500.
      */
     observers: [1, 10, 100, 500, 1500],
     /** Y2.5: connection ramp rates, connections per second */
@@ -140,6 +148,16 @@ export const config = {
     /** Y3.3-Y3.5: writers, and updates per second each writer emits */
     writers: [1, 50, 200],
     writeRate: 10,
+    /**
+     * Y3.5 only: the most agents that flush into one document at once.
+     *
+     * Every agent is also a subscriber, and a server delivers a burst as one
+     * batch: M agents flushing F bytes each put one frame of M × F bytes into
+     * the send buffer of each of the M sockets. With the largest `batchCells`
+     * (413 KB) that is 4 GB at 100 agents and 17 GB at 200, and the load
+     * generator receives all of it.
+     */
+    flushStormMax: 100,
     /** Y4.3: presence ticks per second per client */
     awarenessRate: 1,
     /** Y5.1, Y5.2: document size to grow to, and the update size used to grow it */
@@ -274,7 +292,16 @@ export const config = {
      */
     useYNative: false,
     /** ms a single benchmark may take before it is abandoned and reported as timed out */
-    benchmarkTimeoutMs: 45 * 60 * 1000
+    benchmarkTimeoutMs: 45 * 60 * 1000,
+    /**
+     * MB of memory that must stay available on the machine. Below it the run
+     * stops: the hub processes are killed, the benchmark is reported as stopped
+     * and the results so far are written. The caps above keep the defaults well
+     * clear of it on a 24 GB machine; it is for the run that raised them. A
+     * machine without swap does not slow down when memory runs out, it kills
+     * processes, and not necessarily these.
+     */
+    memoryFloorMB: 4096
   }
 }
 

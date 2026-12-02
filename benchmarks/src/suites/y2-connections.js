@@ -189,7 +189,7 @@ export default {
           closeClients(clients)
           await promise.wait(500)
         }
-        report.note('Capped at `scale.joinStormMax` = ' + config.scale.joinStormMax + ' joiners, separately from the rest of the `connections` sweep: `peak MB per concurrent sync` below is per joiner **per MB of document**, so this is the one measurement bounded by RAM rather than CPU. Y2.5 is where larger populations are covered, by ramping them.\n\nThe join storm: a deploy, a load-balancer failover, or everyone opening the same document at 09:00. The fetch, the state-vector scan and the merge are identical across concurrent joiners of the same document and are nevertheless recomputed for each one (`src/server.js:740-764`). The bytes sent are inherent; this work is not. `queueDepth` is the compute pool\'s unbounded queue, which holds full payloads.')
+        report.note('Capped at `scale.joinStormMax` = ' + config.scale.joinStormMax + ' joiners, separately from the rest of the `connections` sweep: `peak MB per concurrent sync` below is per joiner **per MB of document**, so this is the one measurement bounded by RAM rather than CPU. Y2.5 is where larger populations are covered, by ramping them.\n\nThe join storm: a deploy, a load-balancer failover, or everyone opening the same document at 09:00. The fetch, the state-vector scan and the merge are identical across concurrent joiners of the same document and are nevertheless recomputed for each one (`initialSync` in `src/server.js`). The bytes sent are inherent; this work is not. `queueDepth` is the compute pool\'s unbounded queue, which holds full payloads.')
       }
     },
     {
@@ -245,7 +245,7 @@ export default {
           const writer = await new RawClient({ port: cluster.ports[0], docid }).connect()
           makeCellUpdates(k).forEach(u => writer.send(updateFrame(u)))
           await promise.wait(300)
-          const streamLen = await cluster.streamLen({ org: config.hub.org, docid })
+          const streamLen = await cluster.streamLen({ docid })
           const pgRows = await cluster.pgRows({ docid })
           await cluster.flushCache()
           await cluster.mark()
@@ -264,7 +264,7 @@ export default {
           })
           closeClients(clients)
           writer.close()
-          await cluster.drain()
+          await cluster.purge()
         }
         report.note('The sync cliff, over the network. Y1.1 showed the merge jumps to full price at the first pending update; this is the same effect end to end, plus the `pgRows` effect — every uncompacted row is an extra S3 GET on every sync.')
       }

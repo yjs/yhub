@@ -46,10 +46,24 @@ implicitly: not the test harness, not the server, not the worker.
 ```bash
 npm test               # Run all tests
 npm test -- --filter "\[12/"   # Re-run a single test
+npm run test:cluster   # Run all tests against a redis cluster (three primaries in one container)
+npm run test:sentinel  # Run all tests against a primary, a replica and three sentinels (one container)
 ```
+
+`npm run test:cluster` is the same suite with `TEST_CLUSTER=true`: `dev:up` then also starts the
+`valkey-cluster` compose service, and the shared test hub connects with `redis.mode: 'cluster'`.
+`npm run test:sentinel` does the same with `TEST_SENTINEL=true`, the `valkey-sentinel` service and
+`redis.mode: 'sentinel'`. Both use the same postgres and bucket as `npm test`, so the three must
+not run at the same time. The nodes of both services ask for a password, which the suite gives in
+the url.
 
 Two test runs *within the same worktree* still share a redis prefix and postgres table and must
 stay serial. Across worktrees they are fully independent.
+
+The suite runs with `redis.minMessageLifetime: 3000`, because every test waits until the streams
+of the one before it are trimmed. A server needs 20 seconds with its 5-second pub/sub ping, so
+`tests/utils.js` lowers `stream.pingInterval` on the hubs it creates. A test that creates a
+stream or hub by another way and subscribes with it sets `utils.pingInterval` too.
 
 Tests use `lib0/testing` (not Jest/Mocha). The test runner is `tests/index.js` which imports all test modules. There is no built-in way to run a single test file — all suites run together. To debug:
 
@@ -65,8 +79,17 @@ Environment variables needed for tests: `REDIS`, `POSTGRES`, `S3_ENDPOINT`, `S3_
 
 ### Components
 - **Server** (`src/server.js`, `bin/server.js`) — uWebSockets.js WebSocket server. Accepts client connections, streams updates through Redis, serves initial sync by merging persisted + cached data. Stateless after initial sync.
-- **Worker** (`src/index.js:YHub.startWorker`, `bin/worker.js`) — Background process that reads pending updates from Redis, merges them, persists to S3/PostgreSQL, and trims Redis streams. Uses Redis consumer groups for coordination.
-- **Stream** (`src/stream.js`) — Redis abstraction. Manages Redis streams for rooms (`{prefix}:room:{org}:{docid}:{branch}`), pub/sub, worker task queues.
+- **Worker** (`src/worker.js`, started by `YHub.startWorker`, `bin/worker.js`) — Background process that finds the orgs with tasks, claims tasks, merges pending updates, persists to S3/PostgreSQL, and trims Redis streams.
+- **Stream** (`src/stream.js`) — The public `yhub.stream`, and the document stream itself: one redis stream per document for what must be replayable (updates, prunes, tombstones, auth checks). It composes the modules in `src/redis/`.
+- **Redis layer** (`src/redis/`) — Design in `proposals/document-stream.md`. Nothing outside `src/redis/` and `src/stream.js` knows a key name or a line of Lua; each module owns the Lua for its keys and exports it as `scripts`, which `stream.js` registers. Internal functions take the `Stream` and are marked `@internal`.
+  - `keys.js` — the key layout. Every key of an org carries the hash tag `{<org>}`, the org indexes carry `{orgs}`, so yhub runs on a Redis Cluster.
+  - `client.js` — the only module that knows `redis.mode`: it builds a `RedisInstance` for a single node, a cluster or a master behind sentinels - the client, its `primaries()`, and the transport of its subscriptions. It asks for RESP3 on every connection, and yhub exits if redis refuses it.
+  - `global.js` — every call on the `{orgs}` slot: the updated-orgs index and `next_task_id`, which lists the orgs that have tasks.
+  - `org-tasks.js` — every call on one org's task queue `task:{<org>}`.
+  - `awareness.js` — presence: a hash + zset per document that hold the current state, stamped with the writer's `userid`.
+  - `pubsub.js` / `pubsub-managed.js` — sharded pub/sub transports that report when notifications may have been lost: for a single node, and for a client that owns its subscriptions (cluster, sentinel).
+  - `subscriptions.js` — `DocSubscriptions`: every write publishes its clock, a server pulls what a notification announces (once more if the pull ends below the announced clock), and closes a document's sockets with 1013 when it fell behind.
+  - `migrate.js` — the one-time migration from the 0.11 key layout (`bin/migrate-redis.js`).
 - **Persistence** (`src/persistence.js`) — PostgreSQL layer. Stores metadata (state vectors, content maps, S3 references) in `yhub_ydoc_v1` table.
 - **Permissions** (`src/permissions.js`, exported as `@y/hub/permissions`) — typed permission objects per scope (document/branch/org/global), positional CRUD masks, normalization, the union/intersect merge algebra, and the containment check `hasPermissions(granted, required)`; its throwing REST form `checkPermissions` (in `src/api.js`, exported from `@y/hub`) gates every rest handler. Design docs in `proposals/permissions.md` + `proposals/naming.md`.
 - **Auth plugin** (`src/auth.js`) — the plugin is a subclass of the exported class `AuthPlugin`, configured as top-level `conf.auth` (required with `server`) and instantiated at startup as `yhub.auth`. Its methods: `authenticate`, `get{Global,Org,Branch,Document}Permissions`, `filterAuthorized{Orgs,Branches,Documents}`. The defaults: `authenticate` answers anonymous, the getters throw `methodUnimplemented` (a route of that scope is a 500), the filters ask their getter. The getters other than global take a list and answer `{ resource, permissions }` per resource, in order. `createAuthPlugin(def, { timeout })` builds the subclass, defining a method only for each def member (which receives `yhub` first); those methods check the length and every resource, normalize the permissions, and bound every call by the timeout (503 / ws 1013). `createAuthPlugin` is the preferred way, and our own code (bin, benchmarks, tests, doc examples) only uses it; a hand-written subclass is a documented alternative, called as written, with no guards (only `testAuthPluginSubclass` exercises it). yhub's own gates and custom endpoints call `yhub.auth` directly.
@@ -90,5 +113,5 @@ Environment variables needed for tests: `REDIS`, `POSTGRES`, `S3_ENDPOINT`, `S3_
 ### Data Flow
 1. Client connects via WebSocket → server authenticates via the auth plugin's `authenticate`, then authorizes the document via `yhub.auth.getDocumentPermissions`
 2. Server sends initial sync (merged from PostgreSQL/S3 + Redis cache)
-3. Client updates flow: Client → Server → Redis stream → all subscribed servers → other clients
-4. Worker picks up tasks from Redis worker queue → merges updates → stores in S3 → updates PostgreSQL metadata → trims Redis
+3. Client updates flow: Client → Server → Redis stream + notification on the document's channel → every server that follows the document pulls the stream → other clients
+4. Worker picks a due org from `next_task_id` → claims tasks from the org's queue → merges updates → stores in S3 → updates PostgreSQL metadata → trims Redis

@@ -75,14 +75,21 @@ primitive costs (Y7.1), replaying the real edit sequence (Y7.2), joining the rea
 document with and without a pending edit (Y7.3), concurrent editors (Y7.4), and
 compaction (Y7.5). Sizes come from the trace, so `scale.docSizes` does not apply.
 
-Two knobs worth knowing about:
+Three knobs worth knowing about:
 
 - **Disk.** Every compaction rewrites the whole document *and* its nongc twin, so
   a run at 40 MB moves several GB through S3. If the backend fills up, it
   refuses writes and compaction **fails rather than slows** — documents never drain,
   benchmarks time out, and the numbers look plausible while being meaningless.
-  The suite checks free space at startup, reclaims each benchmark's documents as
-  it goes, and prints a loud warning if any compaction task errors.
+  The suite checks free space at startup, purges each benchmark's org as it
+  goes, and prints a loud warning if any compaction task errors.
+- **Memory.** Three benchmarks ship a lot of bytes to every client at once, and
+  are capped separately from the other sweeps: the join storm (Y2.4,
+  `scale.joinStormMax`), the ramped join (Y2.5, `scale.rampMax`) and the flush
+  storm (Y3.5, `scale.flushStormMax`). The defaults fit a machine with 24 GB.
+  Raise them only with the memory for it: below `run.memoryFloorMB` of available
+  memory the run kills its hub processes, writes what it measured and stops —
+  a machine without swap would otherwise kill processes of its own choosing.
 - **`run.useYNative`.** Off by default, so the report describes the `@y/y` merge
   path yhub actually ships. Turn it on and Y1.7 re-runs the two merge benchmarks
   against the native yrs (Rust) binding, which exists to be benchmarked here and
@@ -91,8 +98,14 @@ Two knobs worth knowing about:
 Groups `Y2`–`Y6` need the databases running; `Y1` is pure CPU and runs anywhere.
 The suite forks a server-only and a worker-only y/hub process so that memory and
 CPU are attributable per role, and it uses its own Redis prefix and its own
-document ids, so it will not disturb a running dev instance beyond the shared
+orgs, so it will not disturb a running dev instance beyond the shared
 Redis/Postgres/S3 servers themselves.
+
+Every benchmark runs in an org of its own (`bench-y2.4`). When it is over, its
+org is purged — its Redis keys, its Postgres rows, its S3 objects — and the
+report lists what remained: see *Left behind* in `RESULTS.md`, which is also
+where a leak in a hub process shows. After a run nothing of the suite is left
+in any of the three.
 
 ### Layout
 
@@ -103,7 +116,7 @@ src/report.js      percentiles and markdown tables
 src/derive.js      turns the measured rows back into the cost model below
 src/fixtures.js    deterministic documents, cached in fixtures/ (gitignored)
 src/measure.js     timing and heap helpers for the pure-CPU benchmarks
-src/cluster.js     starts/stops the hub processes; Redis and Postgres probes
+src/cluster.js     starts/stops the hub processes; the probes; the purge of an org
 src/metrics.js     rss, cpu, event-loop delay, compute-pool depth, S3 op counts
 src/client.js      the raw-protocol websocket client (see Notes on methodology)
 src/verify.js      Y0.2 — checks that client against real @y/websocket clients
@@ -131,14 +144,16 @@ If you read nothing else:
   initial sync, compaction, and (cheaply, per-batch) fan-out.
 - **Fan-out costs what broadcast costs.** Each subscriber is sent the messages
   in the batch, so the server-side total is `messages × subscribers`. That is
-  inherent to broadcasting and no design avoids it. What *is* avoidable: y/hub
-  currently re-merges and re-encodes the batch **per subscriber** rather than
-  once per batch, so it pays that product in CPU rather than only in bytes. A
-  constant factor, not a worse curve — but a removable one.
-- **Awareness (presence) has the same shape and a much larger constant.**
-  Merging presence `JSON.parse`s every participant's state and
-  `JSON.stringify`s the merged result, where a document update is a memcpy. Same
-  `messages × subscribers`, considerably more work per unit.
+  inherent to broadcasting and no design avoids it. The batch is merged and
+  encoded once; per subscriber the server pays a comparison and the bytes.
+- **Awareness (presence) has the same shape and a larger constant.** Every
+  presence update is a write to Redis, and every subscriber is sent the states
+  that changed. Same `messages × subscribers`, about ten times the work per
+  unit of a document update (Y4.1 against Y4.2).
+- **A burst arrives as one batch.** What is written into a document within a
+  short interval is read by one request, merged once and sent as one frame to
+  each subscriber. Many large flushes at once therefore put `subscribers ×
+  burst` bytes into the server's send buffers (Y3.5).
 - **Compaction** is performed by a worker process and should be performed at regular intervals (default: every minute). As stated above, compaction is one of the most expensive operations in yhub.
 
 ---
@@ -249,20 +264,26 @@ single branch is responsible for most of the variance in sync cost.
 
 **Compaction** — the background job that folds a document's pending Redis updates
 into its persisted form and rewrites it. Triggered when a document receives its first
-write after being idle (`src/stream.js:149-152`), and **re-triggered immediately
-after each compaction as long as the document's stream is non-empty**
-(`src/stream.js:192-197`). The worker picks up a pending task once it has been
-idle for `taskDebounce` (`src/stream.js:538`). Net effect: **a continuously
+write after being idle (the `addMessage` script in `src/stream.js`), and **re-triggered
+immediately after each compaction as long as the document's stream is non-empty**
+(the `trimMessages` script). The worker picks up a pending task once it has been
+idle for `taskDebounce` (`src/redis/org-tasks.js`). Net effect: **a continuously
 edited document is compacted roughly every `taskDebounce` seconds, and every
 compaction rewrites the whole document.**
 
-**Fan-out** — delivering one document's messages to its subscribers. The Redis read
-is shared across all documents in a process (`src/stream.js:292`); the per-subscriber
-work is a filter by that subscriber's clock, then a merge, encode and copy
-(`src/stream.js:298-309`, `src/server.js:632-637`).
+**Fan-out** — delivering one document's messages to its subscribers. A write publishes
+its clock on the document's channel, and each process that has the document open reads
+the stream up to it (`src/redis/subscriptions.js`); the per-subscriber work is a filter
+by that subscriber's clock and a copy of the frame, which is merged and encoded once per
+batch (`batchFrame` in `src/server.js`). The results in [RESULTS.md](./RESULTS.md) name
+the commit they were measured on: runs before the redis rework of
+`proposals/document-stream.md` shared one blocking `XREAD` across all documents of a
+process.
 
 **Awareness** — presence: cursors, selections, "who is here". Ephemeral, not
-persisted, but relayed through the same stream.
+persisted. The current states of a document are kept in Redis next to its
+stream (`src/redis/awareness.js`), and a change is announced on the document's
+channel like a write.
 
 ## Tiers
 
@@ -294,11 +315,11 @@ Two things the grades deliberately do *not* punish:
 | # | Operation | When it happens | What it costs | Tier |
 |---|---|---|---|---|
 | 1 | Websocket upgrade + auth | every connect | one auth callback, one small object (`src/server.js:696-731`) | **A** |
-| 2 | Document subscription | every connect | one map/set insert; the Redis `XREAD` is shared across all documents in the process (`src/stream.js:292`) | **A** |
-| 3 | Idle connection | continuously | a `WSUser` and a socket. No `Y.Doc` per connection or per document; no document cache anywhere in the heap (`src/server.js:555-600`, `src/stream.js:110`) | **A** |
+| 2 | Document subscription | every connect | one map/set insert, and for the first connection to a document in the process one `SSUBSCRIBE` (`src/redis/subscriptions.js`) | **A** |
+| 3 | Idle connection | continuously | a `WSUser` and a socket. No `Y.Doc` per connection or per document; no document cache anywhere in the heap (`WSUser` in `src/server.js`) | **A** |
 | 4 | Write an update | every edit | one buffer copy + one linear scan (`Y.createContentIdsFromUpdate`) + one Redis `XADD`. No document is built (`src/server.js:778-788`) | **B** |
-| 5 | Deliver a batch to one subscriber | every edit on your document | filter by the subscriber's clock, binary merge, encode, copy — linear in the batch (`src/server.js:632-637`). Server-side total is this × subscribers, which is what broadcast costs. | **B** |
-| 6 | Deliver an awareness batch to one subscriber | every presence tick | same shape as #5, much larger constant: `JSON.parse` per participant state per message, then `JSON.stringify` per state of the merged result (`@y/protocols/src/awareness.js:209,257`), plus an `Awareness` + throwaway `Y.Doc` + `setInterval` per call (`src/protocol.js:25`). Same redundancy as #5 and no `@todo` | **B** |
+| 5 | Deliver a batch to one subscriber | every edit on your document | filter by the subscriber's clock and copy the frame, which is merged and encoded once per batch (`batchFrame` in `src/server.js`). Server-side total is this × subscribers, which is what broadcast costs. | **B** |
+| 6 | Deliver an awareness batch to one subscriber | every presence tick | same shape as #5 with a larger constant: every presence update is a script call on Redis and a notification, and the states that changed are copied into one frame per batch, never parsed (`src/redis/awareness.js`) | **B** |
 | 7 | Fetch the persisted document | every sync | one Postgres `SELECT` plus **one S3 GET per uncompacted row**, buffered then concatenated then decoded — several copies (`src/persistence.js:171`, `src/plugins/s3.js:102-106`) | **C** |
 | 8 | Compute the state vector | every sync | full linear scan of the document; runs inline below 512 KB, offloads above (`src/compute.js:313-327`). The source comments ~30–40 MB/s — **unverified, and load-bearing** | **C** |
 | 9 | Merge pending updates into the document | every sync **to a document written since its last compaction** — i.e. almost always, for an active document | full binary merge of the whole document plus everything pending. Free if nothing is pending (see the one-update shortcut above) | **C** |
@@ -314,13 +335,12 @@ expected bottleneck is Redis and Postgres rather than the server process.
 
 **Operations 5–6 are broadcast, and broadcast is a product.** `messages ×
 subscribers` is the irreducible cost of telling N people what happened. The
-question worth benchmarking is not the curve but the **constant**: y/hub
-currently merges and encodes once per subscriber instead of once per batch, so
-it spends CPU where it only needed to spend bandwidth. For document updates that
-constant is a memcpy and probably tolerable. For awareness it is a JSON
-round-trip per participant state, which is plausibly an order of magnitude
-worse — **that gap, not any exponent, is what makes presence the thing to ask
-about on a large shared document.** Y1.5 and Y4.2/Y4.3 measure it.
+question worth benchmarking is not the curve but the **constant**. A batch is
+merged and encoded once, so for document updates the constant is a comparison
+and a memcpy. For awareness it is a write to Redis per presence update on top,
+which measures at about ten times a document update per observer — **that gap,
+not any exponent, is what makes presence the thing to ask about on a large
+shared document.** Y1.5 and Y4.2/Y4.3 measure it.
 
 **Operations 7–10 make sync the dominant per-connection cost**, and 11 is what
 happens when many of them land together. Individually they are ordinary linear
@@ -355,7 +375,7 @@ failure being looked for.
 | `workerMem` | worker peak RSS |
 | `s3Ops` / `s3Bytes` | S3 GET/PUT counts and bytes. Counts matter more than local latency — see Notes |
 | `pgRows` | rows in `yhub_ydoc_v1`; every uncompacted row is an S3 GET on every sync |
-| `streamLen` | Redis `XLEN` per document; growth means compaction is not keeping up |
+| `streamLen` | Redis `XLEN` per document. An entry stays for `minMessageLifetime` (60 s), compacted or not, so this is what was written in the last minute |
 | `docSize` | serialized document size, gc and nongc separately |
 | `memUsed` | heap used by an in-memory `Y.Doc`, for the expansion factor |
 | `dropped` | connections closed for backpressure (`src/server.js:650-653`) |
@@ -446,8 +466,11 @@ edits.
   `loopDelay`, `propagationTime` p99) — the same write load concentrated. The
   gap against Y3.3 *is* the per-subscriber delivery cost.
 - **Y3.5] Y3.2 with M agents flushing simultaneously to one document**
-  (`loopDelay`, `propagationTime` p99, `dropped`) — bursty concentrated writes,
-  the realistic worst case for this workload.
+  (`loopDelay`, `propagationTime` p99, `serverMem` peak, `dropped`) — bursty
+  concentrated writes, the realistic worst case for this workload. A server
+  delivers what was written within a short interval as one batch, so each of
+  the M sockets is handed one frame of M flushes: M is capped by
+  `scale.flushStormMax`.
 
 ## Y4: What does an observer cost?
 
@@ -499,9 +522,9 @@ content.
   uses 500. At 40 MB one of those is wrong.
 - **Y5.5] Steady state: a document of size S under continuous edits for T
   minutes** (`streamLen` over time, `pgRows` over time, `workerTime`) — is
-  compaction keeping up? Rising `streamLen` or `pgRows` means it is not, and
-  every sync is getting more expensive as a result. This is the metric to alert
-  on in production.
+  compaction keeping up? Rising `pgRows` means it is not, and every sync is
+  getting more expensive as a result. This is the metric to alert on in
+  production.
 
 ## Y6: The target scenario
 

@@ -5,7 +5,7 @@ import * as buffer from 'lib0/buffer'
 import * as decoding from 'lib0/decoding'
 import * as encoding from 'lib0/encoding'
 import * as utils from './utils.js'
-import { isSmallerRedisClock } from '../src/stream.js'
+import { isSmallerRedisClock } from '../src/redis/clock.js'
 import { wsCloseDocDeleted } from '../src/server.js'
 
 /**
@@ -208,7 +208,7 @@ export const testHardDeleteBlocksPersistence = async tc => {
   ydoc.get().setAttr('a', 1)
   await yhub.deleteDoc(defaultDocRef, { hard: true })
   // a compaction that started before the deletion still arrives here
-  await yhub.persistence.store(defaultDocRef, { lastClock: `${await yhub.stream.getTime()}-0`, ...encodeDocForStore(ydoc) })
+  await yhub.persistence.store(defaultDocRef, { lastClock: `${await yhub.stream.getTime(defaultDocRef.org)}-0`, ...encodeDocForStore(ydoc) })
   t.assert((await yhub.persistence.retrieveDoc(defaultDocRef, { gc: true })).gcDoc.length === 0, 'store is refused')
   // and so does unsafePersistDoc, which bypasses the stream and the api entirely
   await yhub.unsafePersistDoc(defaultDocRef, Y.encodeStateAsUpdate(ydoc), { by: 'user1' })
@@ -217,7 +217,7 @@ export const testHardDeleteBlocksPersistence = async tc => {
   // undo a hard deletion, to get the document back to a soft-deleted state
   await yhub.persistence.deleteTombstone(defaultDocRef)
   await yhub.deleteDoc(defaultDocRef)
-  await yhub.persistence.store(defaultDocRef, { lastClock: `${await yhub.stream.getTime()}-1`, ...encodeDocForStore(ydoc) })
+  await yhub.persistence.store(defaultDocRef, { lastClock: `${await yhub.stream.getTime(defaultDocRef.org)}-1`, ...encodeDocForStore(ydoc) })
   t.assert((await yhub.persistence.retrieveDoc(defaultDocRef, { gc: true })).gcDoc.length === 1, 'a soft deletion still stores')
 }
 
@@ -371,9 +371,8 @@ export const testHardDeleteClearsStream = async tc => {
   const deletedAt = Date.now()
   await utils.waitTasksProcessed(yhub)
   t.assert(await yhub.stream.redis.exists(defaultStream) === 0, 'the stream was trimmed away')
-  // and in one worker pass rather than after the tombstone ages out: under age-based trimming the
-  // key could not go before minMessageLifetime had elapsed, so this bound is what distinguishes them
-  t.assert(Date.now() - deletedAt < yhub.stream.minMessageLifetime, 'the stream drained in one pass')
+  // like every other stream, not before the tombstone aged out: every server has to read it
+  t.assert(Date.now() - deletedAt >= yhub.stream.minMessageLifetime - 1000, 'the tombstone stayed for minMessageLifetime')
   t.assert((await yhub.persistence.retrieveDoc(defaultDocRef, { gc: true })).gcDoc.length === 0, 'the worker persisted nothing')
 }
 
@@ -407,7 +406,7 @@ export const testInlineAssetsPurgeWithoutFetching = async tc => {
   const docRef = { ...defaultDocRef, branch: 'b2' }
   const ydoc = new Y.Doc()
   ydoc.get().setAttr('a', 1)
-  await yhub.persistence.store(docRef, { lastClock: `${await yhub.stream.getTime()}-0`, ...encodeDocForStore(ydoc) })
+  await yhub.persistence.store(docRef, { lastClock: `${await yhub.stream.getTime(defaultDocRef.org)}-0`, ...encodeDocForStore(ydoc) })
   const all = { gc: true, nongc: true, contentmap: true, contentids: true }
   const marked = await yhub.persistence.sql`
     SELECT gcdoc_is_reference AS a, nongcdoc_is_reference AS b, contentmap_is_reference AS c, contentids_is_reference AS d
@@ -434,7 +433,7 @@ export const testPreMigrationRowsPurge = async tc => {
   const docRef = { ...defaultDocRef, branch: 'b2' }
   const ydoc = new Y.Doc()
   ydoc.get().setAttr('a', 1)
-  await yhub.persistence.store(docRef, { lastClock: `${await yhub.stream.getTime()}-0`, ...encodeDocForStore(ydoc) })
+  await yhub.persistence.store(docRef, { lastClock: `${await yhub.stream.getTime(defaultDocRef.org)}-0`, ...encodeDocForStore(ydoc) })
   // what an ALTER-added column looks like on a row that predates it
   await yhub.persistence.sql`
     UPDATE yhub_ydoc_v1 SET gcdoc_is_reference = true, nongcdoc_is_reference = true,

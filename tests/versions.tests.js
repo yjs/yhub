@@ -5,7 +5,7 @@ import * as array from 'lib0/array'
 import * as promise from 'lib0/promise'
 import * as utils from './utils.js'
 import { $updateMessage, $version } from '../src/types.js'
-import { redisClockToMs } from '../src/stream.js'
+import { redisClockToMs } from '../src/redis/clock.js'
 
 /**
  * Named versions (`/version/v1`): crud over annotations of points in the history of a document,
@@ -167,9 +167,9 @@ export const testVersionDefaultTime = async tc => {
     const empty = await request('POST', `/version/v1/${doc}`, input(undefined, 'nothing'))
     t.assert(empty.status === 400 && empty.body.code === 'no-history')
   })
-  await t.groupAsync('the last update on the stream - awareness is skipped', async () => {
+  await t.groupAsync('the last update on the stream - a later message of another type is skipped', async () => {
     await edit(doc, ydoc => ydoc.get().setAttr('a', 1))
-    t.assert((await request('PATCH', `/ydoc/v1/${doc}`, { awareness: new Uint8Array([0]) })).status === 200)
+    await yhub.stream.addMessage(defaultDocRef, utils.nopMessage)
     const [{ messages }] = await yhub.stream.getMessages([{ docRef: defaultDocRef, clock: '0' }])
     t.assert(!$updateMessage.check(array.last(messages)), 'the last stream message is not an update')
     const expected = redisClockToMs(array.last(messages.filter(m => $updateMessage.check(m))).redisClock)

@@ -5,7 +5,8 @@ import * as decoding from 'lib0/decoding'
 import * as encoding from 'lib0/encoding'
 import * as utils from './utils.js'
 import * as delta from 'lib0/delta'
-import * as stream from '../src/stream.js'
+import * as keys from '../src/redis/keys.js'
+import { redisClockToMs } from '../src/redis/clock.js'
 import * as array from 'lib0/array'
 import * as math from 'lib0/math'
 import * as fs from 'node:fs'
@@ -298,7 +299,7 @@ export const testWorker = async tc => {
   t.info('created doc')
   provider.destroy()
   ydoc.destroy()
-  const streamName = stream.encodeRoomName({ org, docid: ydoc.guid, branch: 'main' }, yhub.stream.prefix)
+  const streamName = utils.streamKey({ org, docid: ydoc.guid, branch: 'main' })
   console.info('waiting for stream to be deleted', { streamName })
   await promise.untilAsync(async () => ((await yhub.stream.redis.exists(streamName)) === 1), yhub.conf.redis.minMessageLifetime * 9)
   t.info('stream deleted')
@@ -308,7 +309,7 @@ export const testWorker = async tc => {
   let workertasksEmpty = false
   t.info('waiting for tasks to be empty')
   while (!workertasksEmpty) {
-    workertasksEmpty = await yhub.stream.redis.xLen(yhub.stream.workerStreamName) === 0
+    workertasksEmpty = (await utils.taskEntries()).length === 0
   }
 }
 
@@ -609,20 +610,21 @@ export const testActivityContentIdsFilter = async tc => {
 export const testQuarantineRoundtrip = async tc => {
   const { yhub, defaultDocRef } = await utils.createTestCase(tc)
   const s = yhub.stream
-  const liveKey = stream.encodeRoomName(defaultDocRef, s.prefix)
+  const liveKey = utils.streamKey(defaultDocRef)
+  const taskCount = async () => (await utils.taskEntries()).length
 
-  // seed the live stream directly (bypass the server)
-  await s.addMessage(defaultDocRef, { type: 'awareness:v1', update: new Uint8Array([1, 2, 3]) })
-  await s.addMessage(defaultDocRef, { type: 'awareness:v1', update: new Uint8Array([4, 5, 6]) })
+  // seed the live stream directly (bypass the server) - with updates, an unquarantine drops auth checks
+  await s.addMessage(defaultDocRef, utils.createUpdateMessage('a'))
+  await s.addMessage(defaultDocRef, utils.createUpdateMessage('b'))
   t.assert(await s.redis.exists(liveKey) === 1, 'live stream exists after seeding')
   t.assert(await s.redis.xLen(liveKey) === 2, 'live stream has 2 messages')
-  const workerTasksBefore = await s.redis.xLen(s.workerStreamName)
+  const workerTasksBefore = await taskCount()
   t.assert(workerTasksBefore >= 1, 'seed produced at least one pending compact task')
 
   // quarantine: live moves to a quarantine key, NOP keeps live non-empty
   const qid = await s.quarantine(defaultDocRef)
   t.assert(qid != null, 'quarantine returns a qid')
-  const qKey = stream.encodeQuarantineName(defaultDocRef, s.prefix, /** @type {string} */ (qid))
+  const qKey = utils.quarantineKey(defaultDocRef, /** @type {string} */ (qid))
   t.assert(await s.redis.exists(liveKey) === 1, 'live key still present after quarantine (NOP)')
   t.assert(await s.redis.xLen(liveKey) === 1, 'live stream holds a single NOP entry')
   t.assert(await s.redis.exists(qKey) === 1, 'quarantine key created')
@@ -631,29 +633,58 @@ export const testQuarantineRoundtrip = async tc => {
   // quarantine of a truly absent live stream is a no-op
   const emptyDocRef = { org: defaultDocRef.org, docid: defaultDocRef.docid + '-empty', branch: 'main' }
   t.assert(await s.quarantine(emptyDocRef) === null, 'quarantine no-op when live stream absent')
-  t.assert(await s.redis.exists(stream.encodeRoomName(emptyDocRef, s.prefix)) === 0, 'empty document did not get an orphan NOP')
+  t.assert(await s.redis.exists(utils.streamKey(emptyDocRef)) === 0, 'empty document did not get an orphan NOP')
 
   // listing quarantines
   t.compare(await s.getQuarantineStreams(defaultDocRef), [qid], 'getQuarantineStreams returns only this qid')
 
   // a fresh write after quarantine must NOT enqueue a second compact task, because the NOP
   // keeps the live key non-empty (addMessage's EXISTS check returns 1)
-  await s.addMessage(defaultDocRef, { type: 'awareness:v1', update: new Uint8Array([7]) })
+  await s.addMessage(defaultDocRef, utils.nopMessage)
   t.assert(await s.redis.xLen(liveKey) === 2, 'live stream now holds NOP + fresh message')
-  t.assert(await s.redis.xLen(s.workerStreamName) === workerTasksBefore, 'no additional compact task enqueued after quarantine + write')
+  t.assert(await taskCount() === workerTasksBefore, 'no additional compact task enqueued after quarantine + write')
 
   // unquarantine: messages move back to live, quarantine key deleted
   const moved = await s.unquarantine(defaultDocRef, /** @type {string} */ (qid))
   t.assert(moved === 2, 'unquarantine re-injected 2 messages')
   t.assert(await s.redis.exists(qKey) === 0, 'quarantine key gone')
   t.assert(await s.redis.xLen(liveKey) === 4, 'live stream holds NOP + fresh + 2 re-injected')
-  t.assert(await s.redis.xLen(s.workerStreamName) === workerTasksBefore, 'unquarantine did not enqueue an extra compact task')
+  t.assert(await taskCount() === workerTasksBefore, 'unquarantine did not enqueue an extra compact task')
   t.compare(await s.getQuarantineStreams(defaultDocRef), [], 'no quarantines remain')
 
   // unquarantine of an unknown qid is a no-op
   t.assert(await s.unquarantine(defaultDocRef, 'does-not-exist') === 0, 'unquarantine no-op on unknown qid')
 
   // let the worker drain the live stream
+  await utils.waitTasksProcessed(yhub)
+}
+
+/**
+ * With sentinels the redis client sends a transaction again when its connection drops before the
+ * answer. A quarantine that runs twice keeps the quarantined stream.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testQuarantineSentTwice = async tc => {
+  const { yhub, defaultDocRef } = await utils.createTestCase(tc)
+  const s = yhub.stream
+  await s.addMessage(defaultDocRef, utils.createUpdateMessage('a'))
+  await s.addMessage(defaultDocRef, utils.createUpdateMessage('b'))
+  const redis = /** @type {any} */ (s.redis)
+  // every transaction of the client is sent twice
+  redis.multi = () => {
+    const tx = Object.getPrototypeOf(redis).multi.call(redis)
+    const exec = tx.exec
+    tx.exec = async () => {
+      await exec.call(tx)
+      return exec.call(tx)
+    }
+    return tx
+  }
+  const qid = await s.quarantine(defaultDocRef).finally(() => { delete redis.multi })
+  t.assert(await s.redis.xLen(utils.quarantineKey(defaultDocRef, /** @type {string} */ (qid))) === 2, 'the quarantined stream holds its 2 messages')
+  t.assert(await s.redis.xLen(utils.streamKey(defaultDocRef)) === 2, 'the second run only added a second NOP')
+  t.assert(await s.deleteQuarantineStreams(defaultDocRef) === 1)
   await utils.waitTasksProcessed(yhub)
 }
 
@@ -667,38 +698,39 @@ export const testQuarantineRoundtrip = async tc => {
 export const testDisableCompactionRoundtrip = async tc => {
   const { yhub, defaultDocRef } = await utils.createTestCase(tc)
   const s = yhub.stream
-  const liveKey = stream.encodeRoomName(defaultDocRef, s.prefix)
+  const liveKey = utils.streamKey(defaultDocRef)
+  const taskCount = async () => (await utils.taskEntries()).length
 
   // seed the live stream directly (bypass the server)
-  await s.addMessage(defaultDocRef, { type: 'awareness:v1', update: new Uint8Array([1, 2, 3]) })
-  const workerTasksBefore = await s.redis.xLen(s.workerStreamName)
+  await s.addMessage(defaultDocRef, utils.nopMessage)
+  const workerTasksBefore = await taskCount()
   t.assert(workerTasksBefore >= 1, 'seed produced at least one pending compact task')
 
   // disable: task removed from worker queue, docRef listed as disabled
   await s.disableCompaction(defaultDocRef)
-  t.assert(await s.redis.xLen(s.workerStreamName) === workerTasksBefore - 1, 'compact task removed from worker queue')
+  t.assert(await taskCount() === workerTasksBefore - 1, 'compact task removed from worker queue')
   t.compare(await s.getDisabledCompactionDocRefs(), [defaultDocRef], 'docRef listed as disabled')
 
   // writes while disabled don't enqueue a compact task
-  await s.addMessage(defaultDocRef, { type: 'awareness:v1', update: new Uint8Array([4, 5, 6]) })
-  t.assert(await s.redis.xLen(s.workerStreamName) === workerTasksBefore - 1, 'no compact task enqueued while disabled')
+  await s.addMessage(defaultDocRef, utils.nopMessage)
+  t.assert(await taskCount() === workerTasksBefore - 1, 'no compact task enqueued while disabled')
 
   // the addMessage guard also holds when the disabled document's stream doesn't exist yet
   const freshDocRef = { org: defaultDocRef.org, docid: defaultDocRef.docid + '-fresh', branch: 'main' }
   await s.disableCompaction(freshDocRef)
-  await s.addMessage(freshDocRef, { type: 'awareness:v1', update: new Uint8Array([7]) })
-  t.assert(await s.redis.exists(stream.encodeRoomName(freshDocRef, s.prefix)) === 1, 'fresh stream created')
-  t.assert(await s.redis.xLen(s.workerStreamName) === workerTasksBefore - 1, 'no compact task enqueued for fresh disabled document')
+  await s.addMessage(freshDocRef, utils.nopMessage)
+  t.assert(await s.redis.exists(utils.streamKey(freshDocRef)) === 1, 'fresh stream created')
+  t.assert(await taskCount() === workerTasksBefore - 1, 'no compact task enqueued for fresh disabled document')
 
   // enable: tasks re-enqueued, disabled set empty
   await s.enableCompaction(defaultDocRef)
   await s.enableCompaction(freshDocRef)
-  t.assert(await s.redis.xLen(s.workerStreamName) === workerTasksBefore + 1, 'compact tasks re-enqueued for both documents')
+  t.assert(await taskCount() === workerTasksBefore + 1, 'compact tasks re-enqueued for both documents')
   t.compare(await s.getDisabledCompactionDocRefs(), [], 'no docRefs remain disabled')
 
   // enable on a never-disabled docRef is a no-op
   await s.enableCompaction(defaultDocRef)
-  t.assert(await s.redis.xLen(s.workerStreamName) === workerTasksBefore + 1, 'enable on enabled docRef did not enqueue an extra task')
+  t.assert(await taskCount() === workerTasksBefore + 1, 'enable on enabled docRef did not enqueue an extra task')
   t.assert(await s.redis.exists(liveKey) === 1, 'live stream still present')
 
   // let the worker drain both streams
@@ -716,29 +748,29 @@ export const testDisableCompactionRoundtrip = async tc => {
 export const testTrimMessagesLateWorker = async tc => {
   const { yhub, defaultDocRef } = await utils.createTestCase(tc)
   const s = yhub.stream
-  const liveKey = stream.encodeRoomName(defaultDocRef, s.prefix)
+  const liveKey = utils.streamKey(defaultDocRef)
 
   // seed the live stream directly (bypass the server)
-  await s.addMessage(defaultDocRef, { type: 'awareness:v1', update: new Uint8Array([1, 2, 3]) })
-  const taskid = /** @type {string} */ ((await s.redis.xRange(s.workerStreamName, '-', '+')).find(e => e.message.compact === liveKey)?.id)
+  await s.addMessage(defaultDocRef, utils.nopMessage)
+  const taskid = /** @type {string} */ (await utils.findTask(defaultDocRef))
   t.assert(taskid != null, 'seed produced a pending compact task')
-  const lastClock = array.last(await s.redis.xRange(liveKey, '-', '+')).id
+  const lastClock = array.last(await utils.streamEntries(defaultDocRef)).id
 
   // first completion (the worker that reclaimed the task): acks + re-enqueues a successor task
   await s.trimMessages(defaultDocRef, lastClock, 100000, taskid)
   t.assert(await s.redis.xLen(liveKey) === 1, 'young message survived the trim')
-  const successorTasks = await s.redis.xRange(s.workerStreamName, '-', '+')
+  const successorTasks = await utils.taskEntries()
   t.assert(successorTasks.length === 1 && successorTasks[0].id !== taskid, 'task acked and successor enqueued')
 
   // late completion (the original long-running worker, same taskid): must not touch the stream
   await s.trimMessages(defaultDocRef, lastClock, 0, taskid)
   t.assert(await s.redis.exists(liveKey) === 1, 'late trim did not delete the stream key')
   t.assert(await s.redis.xLen(liveKey) === 1, 'late trim did not trim the stream')
-  t.assert(await s.redis.xLen(s.workerStreamName) === 1, 'late trim did not enqueue another task')
+  t.assert((await utils.taskEntries()).length === 1, 'late trim did not enqueue another task')
 
   // a write must not spawn a second task chain
-  await s.addMessage(defaultDocRef, { type: 'awareness:v1', update: new Uint8Array([4]) })
-  t.assert(await s.redis.xLen(s.workerStreamName) === 1, 'no duplicate compact task after write')
+  await s.addMessage(defaultDocRef, utils.nopMessage)
+  t.assert((await utils.taskEntries()).length === 1, 'no duplicate compact task after write')
 
   // let the worker drain the live stream
   await utils.waitTasksProcessed(yhub)
@@ -752,10 +784,10 @@ export const testWorkerTasksCleanup = async tc => {
   const { ydoc } = await createWsClient({ waitForSync: true, syncAwareness: false })
   ydoc.get().setAttr('key1', 'val1')
   await promise.wait(100)
-  const pendingTasks = await yhub.stream.redis.xLen(yhub.stream.workerStreamName)
+  const pendingTasks = (await utils.taskEntries()).length
   t.assert(pendingTasks > 0, 'expected pending tasks after writing to doc')
   await utils.waitTasksProcessed(yhub)
-  const remainingTasks = await yhub.stream.redis.xLen(yhub.stream.workerStreamName)
+  const remainingTasks = (await utils.taskEntries()).length
   t.assert(remainingTasks === 0, 'expected all tasks to be processed')
 }
 
@@ -792,7 +824,7 @@ export const testPatchAwarenessOnly = async tc => {
   })
   t.assert(presentRes.success === true, 'awareness-only PATCH succeeded')
   await promise.wait(200)
-  t.compare(provider.awareness.states.get(fakeClientid), { user: 'alice' })
+  t.compare(provider.awareness.states.get(fakeClientid), { user: 'alice', userid: 'user1' }, 'stamped with the userid of the request')
 
   const disconnectRes = await patchYhubRequest(`/api/ydoc/v1/${org}/${ydoc.guid}`, {
     awareness: encodeOneEntry(fakeClientid, 2, null)
@@ -826,7 +858,7 @@ export const testPatchUpdateAndAwarenessTogether = async tc => {
   await promise.wait(500)
 
   t.compare(ydoc.get().toDelta(), delta.create(delta.$deltaAny).insert('hi'))
-  t.compare(provider.awareness.states.get(fakeClientid), { user: 'bob' })
+  t.compare(provider.awareness.states.get(fakeClientid), { user: 'bob', userid: 'user1' })
 }
 
 /**
@@ -861,7 +893,7 @@ export const testGetYdocWithAwareness = async tc => {
   // Confirm the bytes are bare-format by feeding them directly to applyAwarenessUpdate.
   const testAw = new awarenessProtocol.Awareness(new Y.Doc())
   awarenessProtocol.applyAwarenessUpdate(testAw, res.awareness, null)
-  t.compare(testAw.states.get(fakeClientid), { user: 'alice' })
+  t.compare(testAw.states.get(fakeClientid), { user: 'alice', userid: 'user1' })
 }
 
 /**
@@ -1017,19 +1049,19 @@ export const testRoomNameEncoding = async tc => {
   const s = yhub.stream
   const hostile = { org, docid: tc.testName + '-*', branch: 'main' }
   const sibling = { org, docid: tc.testName + '-x', branch: 'main' }
-  t.assert(!stream.encodeRoomName(hostile, s.prefix).includes('*'), 'no glob metacharacter survives encoding')
+  t.assert(!keys.encodeDocKey(hostile, s.prefix).includes('*'), 'no glob metacharacter survives encoding')
   for (const str of ['a*b', "!'()*", 'a:b/c%d', 'é ü', '']) {
-    t.compare(stream.uriDecode(stream.uriEncode(str)), str, 'uriEncode/uriDecode roundtrip')
+    t.compare(keys.uriDecode(keys.uriEncode(str)), str, 'uriEncode/uriDecode roundtrip')
   }
-  t.compare(stream.decodeRoomName(stream.encodeRoomName(hostile, s.prefix), s.prefix), hostile, 'room name roundtrip')
+  t.compare(keys.decodeDocKey(keys.encodeDocKey(hostile, s.prefix), s.prefix), hostile, 'document key roundtrip')
   // the payoff: a "*" docid must not reach its sibling's quarantine
-  await s.addMessage(sibling, { type: 'awareness:v1', update: new Uint8Array([0]) })
+  await s.addMessage(sibling, utils.nopMessage)
   const qid = await s.quarantine(sibling)
   t.assert(qid != null)
   t.compare(await s.getQuarantineStreams(hostile), [], 'the hostile docid matches nothing')
   t.compare(await s.getQuarantineStreams(sibling), [(qid)], 'its owner still finds it')
   await s.deleteQuarantineStreams(sibling)
-  await s.redis.del(stream.encodeRoomName(sibling, s.prefix))
+  await s.redis.del(utils.streamKey(sibling))
 }
 
 /**
@@ -1137,7 +1169,7 @@ export const testAttributionsUseStreamTime = async tc => {
   const check = async () => {
     const contentmap = Y.decodeContentMap(/** @type {Uint8Array<ArrayBuffer>} */ ((await yhub.getDoc(defaultDocRef, { contentmap: true })).contentmap))
     updates.forEach(m => {
-      const ms = stream.redisClockToMs(m.redisClock)
+      const ms = redisClockToMs(m.redisClock)
       const attributed = Y.intersectContentMap(contentmap, Y.createContentIdsFromContentMap(Y.decodeContentMap(m.contentmap)))
       t.assert(!attributed.inserts.isEmpty() || !attributed.deletes.isEmpty(), 'every update message is attributed')
       attributed.inserts.forEach(r => t.compare(r.attrs.filter(a => a.name === 'insertAt').map(a => a.val), [ms], 'inserted at the time of the stream id'))

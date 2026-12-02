@@ -1,20 +1,42 @@
 import { fork } from 'node:child_process'
 import { createClient } from 'redis'
 import postgres from 'postgres'
+import { Client as S3Client } from 'minio'
 import * as promise from 'lib0/promise'
+import * as keys from '../../src/redis/keys.js'
 import config from './config.js'
 import { sumProcessMetrics } from './metrics.js'
 
 /**
  * Starts and stops the y/hub processes under test, and owns the parent-side
- * probes (Redis stream lengths, Postgres row counts).
+ * probes (Redis stream lengths, Postgres row counts) and the cleanup.
  *
  * Overrides that differ between benchmarks — `taskDebounce`, `taskConcurrency`,
  * process counts — cause a restart; identical ones reuse the running cluster,
  * so a full sweep does not pay a boot per row.
  */
 
+const MB = 1024 * 1024
+
 const hubEntry = new URL('./proc/hub.js', import.meta.url).pathname
+
+/**
+ * The org of the benchmark that is running. Every benchmark has its own, so
+ * that what it stored can be purged as a whole (`Cluster.purge`) and a
+ * compaction it left behind never touches the documents of the next one.
+ * Clients and probes default to it.
+ */
+export let org = config.hub.org
+
+/**
+ * Every org of this suite starts with this.
+ */
+const orgPrefix = `${config.hub.org}-`
+
+/**
+ * @param {string} benchId
+ */
+export const useOrg = benchId => { org = orgPrefix + benchId.toLowerCase() }
 
 /**
  * @param {any} child
@@ -37,7 +59,7 @@ const request = (child, msg, expect) => promise.create((resolve, reject) => {
 
 export class Cluster {
   /**
-   * @param {{ servers: number, workers: number, taskDebounce: number, taskConcurrency: number, minMessageLifetime: number, computePoolSize: number|null }} opts
+   * @param {{ servers: number, workers: number, taskDebounce: number, taskConcurrency: number, computePoolSize: number|null }} opts
    */
   constructor (opts) {
     this.opts = opts
@@ -49,6 +71,7 @@ export class Cluster {
     this.ports = []
     this.redis = createClient({ url: config.dbs.redis })
     this.sql = postgres(config.dbs.postgres, { connect_timeout: 60 })
+    this.s3 = new S3Client(config.dbs.s3)
   }
 
   /**
@@ -64,7 +87,6 @@ export class Cluster {
       sampleIntervalMs: config.run.sampleIntervalMs,
       hub: {
         taskDebounce: this.opts.taskDebounce,
-        minMessageLifetime: this.opts.minMessageLifetime,
         cacheTtl: config.hub.cacheTtl,
         taskConcurrency: this.opts.taskConcurrency,
         computePoolSize: this.opts.computePoolSize
@@ -101,51 +123,68 @@ export class Cluster {
   get all () { return [...this.servers, ...this.workers] }
 
   /**
-   * Wipe every key this suite owns, plus the persisted rows. Run before each
-   * cluster boot so a benchmark never inherits another one's backlog.
+   * Remove everything this suite ever stored: every key under its prefix, and
+   * the rows and blobs of every benchmark's org. Run before each cluster boot,
+   * so that a benchmark never inherits the backlog of an aborted run, and
+   * after the processes of a cluster have stopped, so that a run leaves
+   * nothing behind.
    */
   async reset () {
-    const prefix = config.dbs.redisPrefix
-    for (const pattern of [`${prefix}:room:*`, `${prefix}:quarantine_room:*`, `${prefix}:cache:*`]) {
-      const keys = await this.redis.keys(pattern)
-      if (keys.length > 0) await this.redis.del(keys)
-    }
-    await this.redis.del(`${prefix}:compaction_disabled`)
-    try {
-      await this.redis.multi()
-        .xGroupDestroy(`${prefix}:worker`, `${prefix}:worker`)
-        .xTrim(`${prefix}:worker`, 'MAXLEN', 0)
-        .xGroupCreate(`${prefix}:worker`, `${prefix}:worker`, '0', { MKSTREAM: true })
-        .exec()
-    } catch (_) {}
+    await this._del(`${config.dbs.redisPrefix}:*`)
     const exists = await this.sql`SELECT EXISTS (SELECT FROM pg_tables WHERE tablename = 'yhub_ydoc_v1')`
-    if (exists?.[0]?.exists) await this.sql`DELETE FROM yhub_ydoc_v1 WHERE org = ${config.hub.org}`
-    await this.resetS3()
+    if (exists?.[0]?.exists) await this.sql`DELETE FROM yhub_ydoc_v1 WHERE starts_with(org, ${orgPrefix})`
+    await this._delBlobs(orgPrefix)
   }
 
   /**
-   * Delete every S3 object this suite has ever written.
+   * Remove everything the running benchmark's org holds: the next row, and
+   * the next benchmark, start from nothing, without waiting for the worker to
+   * compact and trim what this one wrote.
+   *
+   * Call it once the clients are closed. The keys go first: with the task
+   * queue gone no compaction of the org starts any more. One that is running
+   * still writes its row and its blobs, so those go once the workers are idle.
+   */
+  async purge () {
+    await this._del(keys.orgKeyPattern(org, config.dbs.redisPrefix))
+    while ((await promise.all(this.workers.map(c => request(c, { t: 'running' }, 'running')))).some(m => m.tasks > 0)) {
+      await promise.wait(50)
+    }
+    await this.sql`DELETE FROM yhub_ydoc_v1 WHERE org = ${org}`
+    await this._delBlobs(`${org}/`)
+  }
+
+  /**
+   * The blobs of this suite whose org starts with `orgStart`.
    *
    * Dropping the Postgres rows orphans the blobs rather than deleting them, and
-   * a full run writes several GB — without this the bucket grows without bound
-   * until the storage backend starts refusing writes, at which point compaction
-   * fails silently and every Y5/Y6 number is wrong. Scoped to `config.hub.org`,
-   * so it never touches the test suite's or anyone else's objects.
+   * a full run writes several GB — without removing them the bucket grows
+   * without bound until the storage backend starts refusing writes, at which
+   * point compaction fails silently and every Y5/Y6 number is wrong.
+   *
+   * @param {string} orgStart
+   * @return {Promise<Array<string>>}
    */
-  async resetS3 () {
-    const { Client } = await import('minio')
-    const s3 = new Client(config.dbs.s3)
-    for (const prefix of ['id:ydoc:v1', 'id:contentmap:v1', 'id:contentids:v1']) {
-      /** @type {Array<string>} */
-      const names = []
+  async _blobs (orgStart) {
+    /** @type {Array<string>} */
+    const names = []
+    for (const kind of ['id:ydoc:v1', 'id:contentmap:v1', 'id:contentids:v1']) {
       await new Promise((resolve, reject) => {
-        const stream = s3.listObjectsV2(config.dbs.s3.bucket, `${prefix}/${config.hub.org}/`, true)
+        const stream = this.s3.listObjectsV2(config.dbs.s3.bucket, `${kind}/${orgStart}`, true)
         stream.on('data', /** @param {any} o */ o => o.name && names.push(o.name))
         stream.on('end', resolve)
         stream.on('error', reject)
       })
-      if (names.length > 0) await s3.removeObjects(config.dbs.s3.bucket, names)
     }
+    return names
+  }
+
+  /**
+   * @param {string} orgStart
+   */
+  async _delBlobs (orgStart) {
+    const names = await this._blobs(orgStart)
+    if (names.length > 0) await this.s3.removeObjects(config.dbs.s3.bucket, names)
   }
 
   /**
@@ -154,8 +193,32 @@ export class Cluster {
    * instead of the work being benchmarked.
    */
   async flushCache () {
-    const keys = await this.redis.keys(`${config.dbs.redisPrefix}:cache:*`)
-    if (keys.length > 0) await this.redis.del(keys)
+    await this._del(`${config.dbs.redisPrefix}:cache:*`)
+  }
+
+  /**
+   * Delete every key that matches `pattern`.
+   *
+   * @param {string} pattern
+   */
+  async _del (pattern) {
+    for await (const batch of this.redis.scanIterator({ MATCH: pattern, COUNT: 1000 })) {
+      await promise.all(batch.map(key => this.redis.unlink(key)))
+    }
+  }
+
+  /**
+   * The keys that match `pattern`.
+   *
+   * @param {string} pattern
+   */
+  async _keys (pattern) {
+    /**
+     * @type {Array<string>}
+     */
+    const found = []
+    for await (const batch of this.redis.scanIterator({ MATCH: pattern, COUNT: 1000 })) found.push(...batch)
+    return found
   }
 
   /** Reset every process's counters and peak-RSS watermark. */
@@ -164,12 +227,17 @@ export class Cluster {
   }
 
   /**
+   * `tasks` are the compactions: the tasks that persisted a document, and the
+   * ones that failed. A task that only trimmed a stream is not among them —
+   * with a `minMessageLifetime` above `taskDebounce` every document gets one
+   * after its compaction.
+   *
    * @return {Promise<{ server: ReturnType<sumProcessMetrics>, worker: ReturnType<sumProcessMetrics>, tasks: Array<{durationMs: number, error: boolean}>, compactions: Array<{gcBytes: number, nongcBytes: number, contentmapBytes: number}> }>}
    */
   async collect () {
     const server = await promise.all(this.servers.map(c => request(c, { t: 'collect' }, 'metrics').then(m => m.data)))
     const worker = await promise.all(this.workers.map(c => request(c, { t: 'collect' }, 'metrics').then(m => m.data)))
-    const tasks = worker.flatMap(/** @param {any} w */ w => w.tasks)
+    const tasks = worker.flatMap(/** @param {any} w */ w => w.tasks).filter(/** @param {any} t */ t => t.compacted || t.error)
     const failed = tasks.filter(/** @param {any} t */ t => t.error).length
     // A failing compaction (a full S3 backend is the usual cause) leaves the
     // document uncompacted and re-triggers forever, so every downstream number is
@@ -189,13 +257,41 @@ export class Cluster {
   }
 
   /**
+   * What is left when a benchmark is over, its clients are closed and its org
+   * is purged. The hub processes report what they hold after a forced GC: a
+   * figure that grows from one benchmark to the next while nothing is
+   * connected is a leak. The rest should be nothing at all.
+   */
+  async leftBehind () {
+    /** @param {Array<any>} procs */
+    const retained = async procs => (await promise.all(procs.map(c => request(c, { t: 'retained' }, 'retained')))).map(m => m.data)
+    const [server, worker] = await promise.all([retained(this.servers), retained(this.workers)])
+    /** @param {Array<any>} ms @param {string} field */
+    const sum = (ms, field) => ms.reduce((total, m) => total + m[field], 0)
+    global.gc?.()
+    const mem = process.memoryUsage()
+    const rows = await this.sql`SELECT count(*)::int AS n FROM yhub_ydoc_v1 WHERE starts_with(org, ${orgPrefix})`
+    return {
+      'server retained (MB)': sum(server, 'retainedMB'),
+      'server rss (MB)': sum(server, 'rssMB'),
+      'worker retained (MB)': sum(worker, 'retainedMB'),
+      'worker rss (MB)': sum(worker, 'rssMB'),
+      'load generator retained (MB)': (mem.heapUsed + mem.external) / MB,
+      'redis used (MB)': Number((await this.redis.info('memory')).match(/used_memory:(\d+)/)?.[1]) / MB,
+      // the org indexes, tagged `{orgs}`, are not a benchmark's
+      'redis keys': (await this._keys(`${config.dbs.redisPrefix}:*`)).filter(key => !key.endsWith(':{orgs}')).length,
+      'pg rows': rows[0].n,
+      's3 objects': (await this._blobs(orgPrefix)).length
+    }
+  }
+
+  /**
    * `XLEN` of a document's stream. Growth over time means compaction is not keeping
    * up, and every sync is getting more expensive as a result.
    * @param {{ org?: string, docid: string, branch?: string }} docRef
    */
   async streamLen (docRef) {
-    const enc = encodeURIComponent
-    const key = `${config.dbs.redisPrefix}:room:${enc(docRef.org ?? config.hub.org)}:${enc(docRef.docid)}:${enc(docRef.branch ?? 'main')}`
+    const key = keys.encodeDocKey({ org: docRef.org ?? org, docid: docRef.docid, branch: docRef.branch ?? 'main' }, config.dbs.redisPrefix)
     try { return await this.redis.xLen(key) } catch (_) { return 0 }
   }
 
@@ -207,13 +303,13 @@ export class Cluster {
   async pgRows (docRef) {
     const rows = docRef == null
       ? await this.sql`SELECT count(*)::int AS n FROM yhub_ydoc_v1`
-      : await this.sql`SELECT count(*)::int AS n FROM yhub_ydoc_v1 WHERE org = ${docRef.org ?? config.hub.org} AND docid = ${docRef.docid} AND branch = ${docRef.branch ?? 'main'}`
+      : await this.sql`SELECT count(*)::int AS n FROM yhub_ydoc_v1 WHERE org = ${docRef.org ?? org} AND docid = ${docRef.docid} AND branch = ${docRef.branch ?? 'main'}`
     return rows[0].n
   }
 
-  /** Number of compaction tasks still queued. */
+  /** Number of compaction tasks of the running benchmark's org that are still queued. */
   async pendingTasks () {
-    try { return await this.redis.xLen(`${config.dbs.redisPrefix}:worker`) } catch (_) { return 0 }
+    try { return await this.redis.xLen(keys.encodeTaskKey(org, config.dbs.redisPrefix)) } catch (_) { return 0 }
   }
 
   /**
@@ -235,22 +331,28 @@ export class Cluster {
   }
 
   /**
-   * Block until the worker has drained every pending task and no document stream is
-   * left, i.e. the system is quiescent and measurements are not racing a
-   * background compaction.
+   * Block until the worker has drained every pending task of the running
+   * benchmark's org and none of its document streams is left, i.e. its
+   * documents are persisted and trimmed, and measurements are not racing a
+   * background compaction. A stream is trimmed `minMessageLifetime` (60 s)
+   * after its last write at the earliest, by the task that follows the
+   * compaction, so this takes one to two minutes.
    * @param {number} [timeoutMs]
    */
-  async drain (timeoutMs = 120000) {
+  async drain (timeoutMs = 300000) {
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
       const pending = await this.pendingTasks()
-      const active = (await this.redis.keys(`${config.dbs.redisPrefix}:room:*`)).length
-      if (pending === 0 && active === 0) return true
+      const streams = await this._keys(keys.docKeyPattern(config.dbs.redisPrefix))
+      if (pending === 0 && !streams.some(key => keys.decodeDocKey(key, config.dbs.redisPrefix).org === org)) return true
       await promise.wait(200)
     }
     return false
   }
 
+  /**
+   * Stop the processes, and remove what the suite stored.
+   */
   async stop () {
     await promise.all(this.all.map(c => promise.create(resolve => {
       c.once('exit', resolve)
@@ -260,6 +362,7 @@ export class Cluster {
     this.servers = []
     this.workers = []
     this.ports = []
+    await this.reset()
     await this.redis.destroy()
     await this.sql.end({ timeout: 5 })
   }
@@ -267,6 +370,11 @@ export class Cluster {
 
 /** @type {{ cluster: Cluster, key: string }|null} */
 let running = null
+
+/**
+ * A benchmark asked for the cluster since the last `cleanUp()`.
+ */
+let used = false
 
 /** Compaction tasks that errored since the last `takeTaskFailures()`. */
 let taskFailures = 0
@@ -285,15 +393,15 @@ export const takeTaskFailures = () => {
  * Get a cluster with the given settings, reusing the running one when the
  * settings match.
  *
- * @param {Partial<{ servers: number, workers: number, taskDebounce: number, taskConcurrency: number, minMessageLifetime: number, computePoolSize: number|null }>} [overrides]
+ * @param {Partial<{ servers: number, workers: number, taskDebounce: number, taskConcurrency: number, computePoolSize: number|null }>} [overrides]
  * @return {Promise<Cluster>}
  */
 export const getCluster = async (overrides = {}) => {
+  used = true
   const opts = {
     servers: config.hub.servers,
     workers: config.hub.workers,
     taskDebounce: config.hub.taskDebounce,
-    minMessageLifetime: config.hub.minMessageLifetime,
     taskConcurrency: config.hub.taskConcurrency,
     computePoolSize: config.hub.computePoolSize,
     ...overrides
@@ -312,20 +420,25 @@ export const stopCluster = async () => {
 }
 
 /**
- * Reclaim the persisted documents of the benchmark that just finished.
- *
- * Benchmarks reuse a cluster when their settings match, so without this the
- * documents seeded by Y2.1 are still in S3 when Y6.6 runs. At 40 MB apiece that
- * is tens of GB over a full run, and a full backend makes compaction *fail*
- * rather than slow down. Every benchmark seeds its own uniquely-named documents and
- * drains before returning, so nothing downstream depends on what is dropped.
+ * Kill the hub processes at once, for a run that has to end now. What they
+ * stored stays until the next run starts.
  */
-export const reclaimStorage = async () => {
-  if (running == null) return
-  try {
-    await running.cluster.sql`DELETE FROM yhub_ydoc_v1 WHERE org = ${config.hub.org}`
-    await running.cluster.resetS3()
-  } catch (err) {
-    console.warn(`  \x1b[2mstorage reclaim failed: ${/** @type {Error} */ (err).message}\x1b[0m`)
-  }
+export const killCluster = () => {
+  running?.cluster.all.forEach(c => c.kill('SIGKILL'))
+}
+
+/**
+ * After a benchmark: purge its org, and report what is left behind
+ * (`Cluster.leftBehind`). Null for a benchmark that did not use the cluster.
+ *
+ * Benchmarks reuse a cluster when their settings match, so without the purge
+ * the documents seeded by Y2.1 are still in S3 when Y6.6 runs. At 40 MB apiece
+ * that is tens of GB over a full run, and a full backend makes compaction
+ * *fail* rather than slow down.
+ */
+export const cleanUp = async () => {
+  if (running == null || !used) return null
+  used = false
+  await running.cluster.purge()
+  return running.cluster.leftBehind()
 }

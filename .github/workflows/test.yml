@@ -11,6 +11,14 @@ jobs:
   test:
     runs-on: ubuntu-latest
 
+    strategy:
+      fail-fast: false
+      matrix:
+        # the same suite, against a single redis node, against a redis cluster of three primaries
+        # and against a primary with a replica and three sentinels (the `valkey-cluster` and
+        # `valkey-sentinel` services of compose.yaml)
+        redis: [single, cluster, sentinel]
+
     services:
       valkey:
         image: valkey/valkey:alpine
@@ -71,10 +79,25 @@ jobs:
           S3_SECRET_KEY=yhub-dev-secret-key
           S3_YHUB_BUCKET=yhub
           S3_YHUB_TEST_BUCKET=yhub-testing
+          REDIS_CLUSTER_URL=redis://:yhub-dev@localhost:7000
+          REDIS_SENTINEL_URL=redis://:yhub-dev@localhost:7012
+          REDIS_SENTINEL_PASSWORD=yhub-dev-sentinel
           POSTGRES=postgres://yhub:yhub@localhost:5432/yhub
           POSTGRES_TESTING=postgres://yhub:yhub@localhost:5432/yhub-testing
           LOG_LEVEL=info
           EOF
+
+      - name: Start the redis cluster
+        if: matrix.redis == 'cluster'
+        run: |
+          docker compose --profile cluster up -d valkey-cluster
+          until docker compose --profile cluster exec -T valkey-cluster valkey-cli --no-auth-warning -a yhub-dev -p 7000 cluster info | grep -q cluster_state:ok; do sleep 1; done
+
+      - name: Start the redis sentinels
+        if: matrix.redis == 'sentinel'
+        run: |
+          docker compose --profile sentinel up -d valkey-sentinel
+          until docker compose --profile sentinel exec -T valkey-sentinel valkey-cli --no-auth-warning -a yhub-dev-sentinel -p 7012 sentinel master yhub | grep -A1 num-other-sentinels | grep -q 2; do sleep 1; done
 
       - name: Initialize databases
         run: node --env-file .env ./bin/init-db.js
@@ -83,4 +106,7 @@ jobs:
         # an explicit `shell: bash` runs with `-o pipefail` - the default shell doesn't, so a failing
         # test run piped into pino-pretty would pass the step
         shell: bash
+        env:
+          TEST_CLUSTER: ${{ matrix.redis == 'cluster' }}
+          TEST_SENTINEL: ${{ matrix.redis == 'sentinel' }}
         run: node --expose-gc --max-old-space-size=8192 --env-file .env tests/index.js | npx pino-pretty -S -L debug

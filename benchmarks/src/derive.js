@@ -50,7 +50,7 @@ export const derivedSection = report => {
     { symbol: 't_merge', meaning: 'binary merge rate (sync, fan-out)', value: val(mergeThroughput, 'MB/s', 1), from: 'Y1.1' },
     { symbol: 't_docmerge', meaning: 'document merge rate (compaction, gc)', value: val(docMergeThroughput, 'MB/s', 1), from: 'Y1.4' },
     { symbol: 'k_doc', meaning: 'Y.Doc expansion factor, retained bytes per serialized byte', value: val(expansion, '×', 1), from: 'Y1.4' },
-    { symbol: 't_aw (bare cursor)', meaning: 'awareness merge, per participant state, per subscriber', value: val(awSmall, 'µs'), from: 'Y1.5' },
+    { symbol: 't_aw (bare cursor)', meaning: 'awareness encode, per participant state, once per batch', value: val(awSmall, 'µs'), from: 'Y1.5' },
     { symbol: 't_aw (full presence)', meaning: 'the same with a realistic presence payload', value: val(awLarge, 'µs'), from: 'Y1.5' },
     { symbol: 'c_conn', meaning: 'server memory per idle connection', value: val(cConn, 'MB', 4), from: 'Y2.2' },
     { symbol: 'c_doc', meaning: 'server memory per subscribed document', value: val(cDoc, 'MB', 4), from: 'Y2.1' },

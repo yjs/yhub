@@ -7,9 +7,11 @@ import * as number from 'lib0/number'
 import * as promise from 'lib0/promise'
 import * as s from 'lib0/schema'
 import * as sha256 from 'lib0/hash/sha256'
-import { createApiEndpoint, DocDeletedError, $updateMessage, $versionCreate, $versionPut, $versionPatch } from './types.js'
+import { createApiEndpoint, DocDeletedError, $learnClock, $updateMessage, $versionCreate, $versionPut, $versionPatch } from './types.js'
 import { createDocumentPermissions, hasPermissions } from './permissions.js'
-import { redisClockToMs, encodeDocUpdatedMember } from './stream.js'
+import { redisClockToMs } from './redis/clock.js'
+import { encodeDocMember } from './redis/keys.js'
+import { writeAwareness } from './redis/awareness.js'
 // benign import cycle with api.js - its exports are only referenced at request time, never during
 // module evaluation
 import { apiError, checkPermissions, encodedAny } from './api.js'
@@ -46,9 +48,9 @@ const ydocEndpoint = createApiEndpoint('ydoc', {
          * @type {{ doc: Uint8Array, awareness?: Uint8Array }}
          */
         const body = { doc: gcDoc || nongcDoc || Y.encodeStateAsUpdate(new Y.Doc()) }
-        // mergeAwarenessUpdates returns wire-format (messageAwareness uint + varUint8Array).
-        // Strip the wrapper so the caller gets bare bytes consumable by applyAwarenessUpdate
-        // and by the PATCH `awareness` field.
+        // getDoc returns an awareness message (messageAwareness uint + varUint8Array). Strip the
+        // wrapper so the caller gets bare bytes consumable by applyAwarenessUpdate and by the
+        // PATCH `awareness` field. A message without entries is 3 bytes long.
         if (awareness != null && awareness.byteLength > 3) {
           const dec = decoding.createDecoder(awareness)
           decoding.readVarUint(dec)
@@ -99,9 +101,8 @@ const ydocEndpoint = createApiEndpoint('ydoc', {
         const contentmap = createContentMap(Y.createContentIdsFromUpdate(update), /** @type {string} */ (req.authInfo?.userid), customAttributions)
         await req.yhub.stream.addMessage(req.docRef, { type: 'ydoc:update:v1', contentmap, update })
       }
-      if (awareness != null) {
-        await req.yhub.stream.addMessage(req.docRef, { type: 'awareness:v1', update: awareness })
-      }
+      // presence is stamped with the caller's userid - null for an anonymous one
+      if (awareness != null) await writeAwareness(req.yhub.stream, req.docRef, awareness, req.authInfo?.userid ?? null)
       return { success: true, message: 'Document updated' }
     }
   }
@@ -288,10 +289,10 @@ const activityEndpoint = createApiEndpoint('activity', {
  * deletion), the number the changeset response carries as `t` too. A poller stores `next` as its
  * cursor and `t` per document, and fetches a listed document when its `t` moved. The protocol is
  * documented in API.md ("Updated documents"): `since` is exclusive, a page never splits a
- * millisecond (so `limit` is soft, as in the global listing below), `next === since` means caught
- * up (a page can be empty while `next` advanced: every document on it was filtered out), a
- * document may be listed twice across pages but is never missed. The filter is one
- * `yhub.auth.filterAuthorizedDocuments` call per page, requiring ydoc `r` of every listed document.
+ * millisecond (so `limit` is soft), `next === since` means caught up (a page can be empty while
+ * `next` advanced: every document on it was filtered out), a document may be listed twice across
+ * pages but is never missed. The filter is one `yhub.auth.filterAuthorizedDocuments` call per
+ * page, requiring ydoc `r` of every listed document.
  *
  * Two sources - the redis index of live streams and the persisted rows - are read concurrently
  * with the page's `limit` each and merged. A source that returned fewer rows than `limit` is
@@ -337,7 +338,7 @@ const updatedEndpoint = createApiEndpoint('updated', {
        * @type {Map<string, { docid: string, branch: string, t: number }>}
        */
       const page = new Map()
-      docs.forEach(d => page.set(encodeDocUpdatedMember({ org, docid: d.docid, branch: d.branch }), d))
+      docs.forEach(d => page.set(encodeDocMember({ org, docid: d.docid, branch: d.branch }), d))
       // [member, doc], oldest first
       const candidates = array.from(page).sort(([, a], [, b]) => a.t - b.t)
       // one batch check for the whole page. A failing plugin fails the request (503 - see
@@ -345,7 +346,7 @@ const updatedEndpoint = createApiEndpoint('updated', {
       // answer is matched by value - an entry that is not on the page lists nothing. An empty page
       // asks nothing: a plugin is never asked about an empty list.
       const answer = candidates.length === 0 ? [] : await yhub.auth.filterAuthorizedDocuments(candidates.map(([, d]) => ({ org, docid: d.docid, branch: d.branch })), createDocumentPermissions({ ydoc: '-r--' }), authInfo)
-      const readable = new Set(answer.filter(docRef => docRef.org === org).map(encodeDocUpdatedMember))
+      const readable = new Set(answer.filter(docRef => docRef.org === org).map(encodeDocMember))
       return { docs: candidates.filter(([member]) => readable.has(member)).map(([, d]) => d), next }
     }
   }
@@ -355,14 +356,15 @@ const updatedEndpoint = createApiEndpoint('updated', {
  * The orgs the index learned a change of after `since`, oldest first, as `{ org, t }` - `t` being
  * the org's last-change clock (the max over its documents' `t` in the org-level listing above), the
  * trigger to page `GET /updated/{org}` with a per-org cursor. `since` and `next` are learn clocks,
- * not change clocks (see `encodeOrgUpdatedKey`): a change that reached the index late - another
- * process's batch, a crash repaired by the worker - is stamped when it arrives, so it is listed
- * after every cursor that came before it. Paging as in the org-level listing - `since` is exclusive,
- * `next === since` means caught up, a page never splits a millisecond (so `limit` is soft) -
- * except that it lists every org learned so far, while `next` never names the millisecond the
- * page was read in (see `Stream.getUpdatedOrgs`). The default limit is large (10000): every restamp
- * moves an org to the end, so a consumer that reads small pages and falls behind never reaches the
- * orgs that change more often than it lags (API.md, "Updated orgs").
+ * not change clocks (`<ms>-<seq>`, see `redis/global.js`): a change that reached the index late -
+ * another process's batch, a crash repaired by the worker - is stamped when it arrives, so it is
+ * listed after every cursor that came before it. Paging as in the org-level listing - `since` is
+ * exclusive, `next === since` means caught up - except that every org has a learn clock of its
+ * own, so a page holds at most `limit` orgs, and that it lists every org learned so far, while
+ * `next` never names the millisecond the page was read in (see `Stream.getUpdatedOrgs`). The
+ * default limit is large (10000): every restamp moves an org to the end, so a consumer that
+ * reads small pages and falls behind never reaches the orgs that change more often than it lags
+ * (API.md, "Updated orgs").
  *
  * The global `endpoint.updated` grant gates the route, and the listing covers only the orgs of the
  * caller's global `orgs` facet - every org for `'*'`. Without `orgs` the request is refused with the
@@ -372,9 +374,9 @@ const updatedEndpoint = createApiEndpoint('updated', {
 const updatedOrgsEndpoint = createApiEndpoint('updated', {
   scope: 'global',
   get: {
-    $query: { since: s.$uint.optional, limit: s.$uint.optional },
+    $query: { since: $learnClock.optional, limit: s.$uint.optional },
     handler: async req => {
-      const since = req.query.since ?? 0
+      const since = req.query.since ?? '0'
       const limit = math.max(req.query.limit ?? 10000, 1)
       const access = req.permissions?.orgs ?? false
       // no `required`: any list satisfies the route, which a permission object cannot express
@@ -456,7 +458,7 @@ const versionEndpoint = createApiEndpoint('version', {
       if (t === 0) throw apiError(400, 'no point of the document history to name', { code: 'no-history' })
       checkPermissions(req.permissions, createDocumentPermissions({ history: { from: t, version: 'c---' } }))
       const published = hasPermissions(req.permissions, publishing(t)) ? body.published : undefined
-      const version = await req.yhub.persistence.storeVersion(docRef, { t, name: body.name, custom, published, at: await req.yhub.stream.getTime(), by: req.authInfo.userid })
+      const version = await req.yhub.persistence.storeVersion(docRef, { t, name: body.name, custom, published, at: await req.yhub.stream.getTime(docRef.org), by: req.authInfo.userid })
       // `null` is also a hard deletion racing this request - too rare to tell apart
       if (version == null) throw apiError(409, `a named version exists at ${t}`, { code: 'version-exists' })
       return version
@@ -472,7 +474,7 @@ const versionEndpoint = createApiEndpoint('version', {
       const custom = encodeVersionCustom(req.yhub, body)
       await refuseDeleted(req.yhub, docRef)
       const publisher = hasPermissions(req.permissions, publishing(body.t))
-      const version = await req.yhub.persistence.storeVersion(docRef, { t: body.t, name: body.name, custom, published: publisher ? body.published : undefined, at: await req.yhub.stream.getTime(), by: req.authInfo.userid }, { replace: true, mayWritePublished: publisher })
+      const version = await req.yhub.persistence.storeVersion(docRef, { t: body.t, name: body.name, custom, published: publisher ? body.published : undefined, at: await req.yhub.stream.getTime(docRef.org), by: req.authInfo.userid }, { replace: true, mayWritePublished: publisher })
       if (version == null) {
         // a published version the caller may not write - or a hard deletion racing this request
         const [current] = await req.yhub.persistence.retrieveVersions(docRef, { from: body.t, to: body.t })
@@ -491,7 +493,7 @@ const versionEndpoint = createApiEndpoint('version', {
       const custom = encodeVersionCustom(req.yhub, body)
       await refuseDeleted(req.yhub, docRef)
       const publisher = hasPermissions(req.permissions, publishing(body.t))
-      const { updated, version } = await req.yhub.persistence.updateVersion(docRef, { t: body.t, name: body.name, custom, published: publisher ? body.published : undefined, at: await req.yhub.stream.getTime(), by: req.authInfo.userid, updatedAt: body.updatedAt }, { mayWritePublished: publisher })
+      const { updated, version } = await req.yhub.persistence.updateVersion(docRef, { t: body.t, name: body.name, custom, published: publisher ? body.published : undefined, at: await req.yhub.stream.getTime(docRef.org), by: req.authInfo.userid, updatedAt: body.updatedAt }, { mayWritePublished: publisher })
       if (version == null) throw apiError(404, `no named version at ${body.t}`, { code: 'version-not-found' })
       if (!updated) {
         // the state the caller read, but published - frozen for callers that may not publish

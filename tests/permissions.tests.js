@@ -2,6 +2,7 @@ import * as t from 'lib0/testing'
 import * as prng from 'lib0/prng'
 import * as f from 'lib0/function'
 import * as p from '../src/permissions.js'
+import { $org, $docRef } from '../src/types.js'
 
 const doc = /** @type {'permissions:document:v1'} */ ('permissions:document:v1')
 
@@ -23,6 +24,19 @@ const allCruds = /** @type {any} */ (Array.from({ length: 16 }, (_v, bits) => 'c
 const norm = perms => {
   const n = p.normalizeDocumentPermissions(perms)
   return { ...n, endpoint: { ...n.endpoint } }
+}
+
+/**
+ * An org name is a nonempty string: every key of an org carries the redis cluster hash tag
+ * `{<org>}`, and `{}` is no hash tag. `$org` is in every schema that carries an org.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testOrgNameIsNonempty = _tc => {
+  t.assert($org.check('o') && $org.check(' ') && !$org.check('') && !$org.check(null))
+  t.assert($docRef.check({ org: 'o', docid: '', branch: 'main' }) && !$docRef.check({ org: '', docid: 'd', branch: 'main' }))
+  t.compare(/** @type {any} */ (p.normalizePermissions(p.createGlobalPermissions({ orgs: ['o'] }))).orgs, ['o'])
+  t.fails(() => p.normalizePermissions(p.createGlobalPermissions({ orgs: [''] })))
 }
 
 /**

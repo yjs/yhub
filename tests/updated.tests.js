@@ -4,8 +4,10 @@ import * as promise from 'lib0/promise'
 import * as array from 'lib0/array'
 import * as buffer from 'lib0/buffer'
 import * as delta from 'lib0/delta'
-import * as awarenessProtocol from '@y/protocols/awareness'
 import * as stream from '../src/stream.js'
+import * as keys from '../src/redis/keys.js'
+import * as global from '../src/redis/global.js'
+import { redisClockToMs } from '../src/redis/clock.js'
 import { createDocumentPermissions, hasPermissions, normalizeDocumentPermissions } from '../src/permissions.js'
 import { createContentMap } from '../src/y-utils.js'
 import * as utils from './utils.js'
@@ -19,18 +21,24 @@ import { createAuthPlugin } from '@y/hub'
 
 const { yhub, defaultOrg: org } = utils
 const redis = yhub.stream.redis
-const indexKey = stream.encodeDocUpdatedKey(org, yhub.stream.prefix)
-const orgIndexKey = stream.encodeOrgUpdatedKey(yhub.stream.prefix)
-const orgLastChangeKey = stream.encodeOrgLastChangeKey(yhub.stream.prefix)
+const indexKey = keys.encodeDocUpdatedKey(org, yhub.stream.prefix)
+const orgIndexKey = keys.encodeOrgUpdatedKey(yhub.stream.prefix)
+const orgLastChangeKey = keys.encodeOrgLastChangeKey(yhub.stream.prefix)
 
 /**
- * The learn clock of `o` - the score of the member its last-change clock names.
+ * The clock of the global slot, which stamps the org index: an org named `orgs` shares its hash
+ * tag.
+ */
+const globalTime = () => yhub.stream.getTime('orgs')
+
+/**
+ * The learn stamp of `o` - the score of the member its last-change clock names.
  *
  * @param {string} o
  */
 const learnedOf = async o => {
   const lastChange = await redis.hGet(orgLastChangeKey, o)
-  return lastChange == null ? null : redis.zScore(orgIndexKey, stream.encodeOrgUpdatedMember(o, lastChange))
+  return lastChange == null ? null : redis.zScore(orgIndexKey, global.encodeOrgUpdatedMember(o, lastChange))
 }
 
 /**
@@ -128,15 +136,6 @@ const list = async query => {
 }
 
 /**
- * A well-formed presence update - connected clients decode what the server fans out to them.
- */
-const presence = () => {
-  const awareness = new awarenessProtocol.Awareness(new Y.Doc())
-  awareness.setLocalState({ user: 'tester' })
-  return /** @type {Uint8Array<ArrayBuffer>} */ (awarenessProtocol.encodeAwarenessUpdate(awareness, [awareness.clientID]))
-}
-
-/**
  * Append one edit of `ydoc` to `docRef`'s stream, the way a socket does, and return the ms of its
  * stream clock.
  *
@@ -149,20 +148,20 @@ const appendEdit = async (docRef, ydoc, edit) => {
   edit()
   const update = Y.encodeStateAsUpdate(ydoc, sv)
   const id = await yhub.stream.addMessage(docRef, { type: 'ydoc:update:v1', update, contentmap: createContentMap(Y.createContentIdsFromUpdate(update), 'user1', []) })
-  return stream.redisClockToMs(id)
+  return redisClockToMs(id)
 }
 
 /**
- * The index entry is written by a content message (an update, a prune), never by awareness, at
+ * The index entry is written by a content message (an update, a prune), never by another one, at
  * that message's stream clock, and it leaves with the stream.
  *
  * @param {t.TestCase} tc
  */
 export const testIndexFollowsTheStream = async tc => {
   const { defaultDocRef: docRef, defaultStream: liveKey } = await utils.createTestCase(tc)
-  const member = stream.encodeDocUpdatedMember(docRef)
-  await yhub.stream.addMessage(docRef, { type: 'awareness:v1', update: presence() })
-  t.assert(await redis.zScore(indexKey, member) === null, 'awareness does not index the document')
+  const member = keys.encodeDocMember(docRef)
+  await yhub.stream.addMessage(docRef, utils.nopMessage)
+  t.assert(await redis.zScore(indexKey, member) === null, 'an auth check does not index the document')
   const ydoc = new Y.Doc()
   const t1 = await appendEdit(docRef, ydoc, () => ydoc.get().insert(0, 'hello'))
   t.assert(await redis.zScore(indexKey, member) === t1, 'an update indexes the document at its stream clock')
@@ -173,14 +172,14 @@ export const testIndexFollowsTheStream = async tc => {
   t.compare(docs, [{ docid: docRef.docid, branch: docRef.branch, t: t2 }])
   t.assert(now >= t2, 'with the redis time after the read')
   await promise.wait(5)
-  const t3 = stream.redisClockToMs(await yhub.stream.addMessage(docRef, { type: 'prune:v1', prune: Y.encodeIdSet(Y.createIdSet()) }))
+  const t3 = redisClockToMs(await yhub.stream.addMessage(docRef, { type: 'prune:v1', prune: Y.encodeIdSet(Y.createIdSet()) }))
   t.assert(t3 > t2 && await redis.zScore(indexKey, member) === t3, 'a prune changes the document too')
   // the trim script's own path: an emptied stream takes its index entry with it. The script measures
   // age in whole seconds, so the last entry has to be in an earlier second than the trim.
-  const taskid = (await redis.xRange(yhub.stream.workerStreamName, '-', '+')).find(e => e.message.compact === liveKey)?.id
+  const taskid = await utils.findTask(docRef)
   t.assert(taskid != null)
   await promise.wait(1000 - (t3 % 1000) + 20)
-  await yhub.stream.trimMessages(docRef, array.last(await redis.xRange(liveKey, '-', '+')).id, 0, /** @type {string} */ (taskid))
+  await yhub.stream.trimMessages(docRef, array.last(await utils.streamEntries(docRef)).id, 0, /** @type {string} */ (taskid))
   t.assert(await redis.exists(liveKey) === 0, 'the stream is gone')
   t.assert(await redis.zScore(indexKey, member) === null, 'and so is the index entry')
 }
@@ -192,7 +191,7 @@ export const testIndexFollowsTheStream = async tc => {
  */
 export const testUnquarantineKeepsIndexing = async tc => {
   const { defaultDocRef: docRef } = await utils.createTestCase(tc)
-  const member = stream.encodeDocUpdatedMember(docRef)
+  const member = keys.encodeDocMember(docRef)
   const ydoc = new Y.Doc()
   const t1 = await appendEdit(docRef, ydoc, () => ydoc.get().insert(0, 'hello'))
   const qid = await yhub.stream.quarantine(docRef)
@@ -207,7 +206,7 @@ export const testUnquarantineKeepsIndexing = async tc => {
 /**
  * The protocol end to end on the shared hub: the fresh half lists documents the moment they are
  * written, pages end at millisecond boundaries and `next === since` means caught up, the persisted
- * half takes over after compaction with the same clocks (trailing awareness does not move them),
+ * half takes over after compaction with the same clocks (a trailing auth check does not move them),
  * the changeset carries the same `t` and `diff=true` yields exactly the next change, and a
  * deletion is listed at its time with the document's fetch answering 404.
  *
@@ -215,7 +214,7 @@ export const testUnquarantineKeepsIndexing = async tc => {
  */
 export const testUpdatedListing = async tc => {
   const { createWsClient } = await utils.createTestCase(tc)
-  const since = (await yhub.stream.getTime()) - 1
+  const since = (await yhub.stream.getTime(org)) - 1
   const a = await createWsClient({ docid: 'a', waitForSync: true })
   a.ydoc.get().applyDelta(delta.create().insert('hello').done())
   await promise.wait(50)
@@ -240,25 +239,25 @@ export const testUpdatedListing = async tc => {
     t.assert(p3.docs.length === 0 && p3.next === tb, 'next === since: caught up')
   })
   t.assert((await get(`/changeset/v1/${org}/${bRef.docid}`)).body.t === tb, 'the changeset reports the same clock')
-  // presence after the last edit must not count as an update - neither on the stream nor, after
-  // compaction, in the persisted row
-  await yhub.stream.addMessage(bRef, { type: 'awareness:v1', update: presence() })
-  t.assert(await redis.zScore(indexKey, stream.encodeDocUpdatedMember(bRef)) === tb)
+  // an auth check after the last edit must not count as an update - neither on the stream nor,
+  // after compaction, in the persisted row
+  await yhub.stream.addMessage(bRef, utils.nopMessage)
+  t.assert(await redis.zScore(indexKey, keys.encodeDocMember(bRef)) === tb)
   utils.cleanPreviousClients()
   await utils.waitTasksProcessed(yhub)
   await t.groupAsync('the persisted half', async () => {
-    t.assert(await redis.zScore(indexKey, stream.encodeDocUpdatedMember(bRef)) === null, 'the index entry left with the stream')
+    t.assert(await redis.zScore(indexKey, keys.encodeDocMember(bRef)) === null, 'the index entry left with the stream')
     t.compare((await list(`since=${since}`)).docs.map(d => [d.docid, d.t]), [[aRef.docid, ta], [bRef.docid, tb]], 'same documents, same clocks')
-    t.assert(stream.redisClockToMs((await yhub.persistence.retrieveDoc(bRef, {})).lastClock) === tb, 'the row is keyed by the last update')
+    t.assert(redisClockToMs((await yhub.persistence.retrieveDoc(bRef, {})).lastClock) === tb, 'the row is keyed by the last update')
     t.assert((await get(`/changeset/v1/${org}/${bRef.docid}`)).body.t === tb)
     // a document in both sources at one clock - a redis entry at its last update, the row at the
     // same clock - fills a page of one twice over; it is listed once and the cursor moves past it
-    await redis.zAdd(indexKey, { score: tb, value: stream.encodeDocUpdatedMember(bRef) })
+    await redis.zAdd(indexKey, { score: tb, value: keys.encodeDocMember(bRef) })
     const p1 = await list(`since=${ta}&limit=1`)
     t.compare(p1.docs.map(d => d.docid), [bRef.docid])
     t.assert(p1.next === tb)
     t.assert((await list(`since=${tb}&limit=1`)).next === tb, 'caught up')
-    await redis.zRem(indexKey, stream.encodeDocUpdatedMember(bRef))
+    await redis.zRem(indexKey, keys.encodeDocMember(bRef))
   })
   await t.groupAsync('the consumer loop: a new edit, then the diff since the stored clock', async () => {
     const b2 = await createWsClient({ docid: 'b', waitForSync: true })
@@ -286,7 +285,7 @@ export const testUpdatedListing = async tc => {
     // the deletion must outlive its stream entry: compaction re-persists the soft-deleted document
     // at the tombstone's clock, so a poller that was away sees the clock move
     await utils.waitTasksProcessed(yhub)
-    t.assert(stream.redisClockToMs((await yhub.persistence.retrieveDoc(aRef, {})).lastClock) >= tombstone.deletedAt, 'the row is keyed at the deletion')
+    t.assert(redisClockToMs((await yhub.persistence.retrieveDoc(aRef, {})).lastClock) >= tombstone.deletedAt, 'the row is keyed at the deletion')
     const still = (await list(`since=${t2}`)).docs
     t.assert(still.length === 1 && still[0].docid === aRef.docid && still[0].t >= tombstone.deletedAt, 'still listed after the stream is gone')
   })
@@ -324,7 +323,7 @@ const pagesOf = async (since, limit) => {
  */
 export const testPagesNeverSplitAMillisecond = async tc => {
   await utils.createTestCase(tc)
-  const since = (await yhub.stream.getTime()) - 1
+  const since = (await yhub.stream.getTime(org)) - 1
   const docids = ['x', 'y', 'z'].map(s => `${tc.testName}-${s}`)
   const multi = redis.multi()
   docids.forEach(docid => {
@@ -332,8 +331,8 @@ export const testPagesNeverSplitAMillisecond = async tc => {
     const ydoc = new Y.Doc()
     ydoc.get().insert(0, 'x')
     const update = Y.encodeStateAsUpdate(ydoc)
-    const m = { type: 'ydoc:update:v1', update, contentmap: createContentMap(Y.createContentIdsFromUpdate(update), 'user1', []) }
-    multi.addMessage(stream.encodeRoomName(docRef, yhub.stream.prefix), indexKey, stream.encodeDocUpdatedMember(docRef), true, Buffer.from(buffer.encodeAny(m)))
+    const m = { type: /** @type {const} */ ('ydoc:update:v1'), update, contentmap: createContentMap(Y.createContentIdsFromUpdate(update), 'user1', []) }
+    multi.addMessage(...stream.addMessageArgs(yhub.stream, docRef, m))
   })
   await multi.exec()
   await promise.wait(5)
@@ -343,7 +342,7 @@ export const testPagesNeverSplitAMillisecond = async tc => {
   await t.groupAsync('the persisted half', async () => {
     const gone = ['p', 'q', 'r'].map(s => ({ org, docid: `${tc.testName}-${s}`, branch: 'main' }))
     await promise.all(gone.map(docRef => yhub.persistence.deleteTombstone(docRef)))
-    const deletedAt = await yhub.stream.getTime()
+    const deletedAt = await yhub.stream.getTime(org)
     await promise.all(gone.map(docRef => yhub.persistence.storeTombstone(docRef, { deletedAt, hard: false, by: null })))
     await promise.wait(5)
     for (const limit of [1, 2]) {
@@ -365,12 +364,12 @@ export const testPagesNeverSplitAMillisecond = async tc => {
  */
 export const testPageEndsBeforeTheOpenMillisecond = async tc => {
   const { defaultDocRef: docRef } = await utils.createTestCase(tc)
-  const since = (await yhub.stream.getTime()) - 1
+  const since = (await yhub.stream.getTime(org)) - 1
   const ydoc = new Y.Doc()
   const t1 = await appendEdit(docRef, ydoc, () => ydoc.get().insert(0, 'hello'))
   await promise.wait(5)
-  const ahead = stream.encodeDocUpdatedMember({ org, docid: `${tc.testName}-ahead`, branch: 'main' })
-  await redis.zAdd(indexKey, { score: (await yhub.stream.getTime()) + 60000, value: ahead })
+  const ahead = keys.encodeDocMember({ org, docid: `${tc.testName}-ahead`, branch: 'main' })
+  await redis.zAdd(indexKey, { score: (await yhub.stream.getTime(org)) + 60000, value: ahead })
   const page = await list(`since=${since}`)
   await redis.zRem(indexKey, ahead)
   t.compare(page.docs.map(d => d.docid), [docRef.docid], 'a closed millisecond is listed, a later one is not')
@@ -388,7 +387,7 @@ export const testPageEndsBeforeTheOpenMillisecond = async tc => {
  */
 export const testFilterAuthorized = async tc => {
   await utils.createTestCase(tc)
-  const since = (await yhub.stream.getTime()) - 1
+  const since = (await yhub.stream.getTime(org)) - 1
   const publicRef = { org, docid: `${tc.testName}-public`, branch: 'main' }
   const secretRef = { org, docid: `${tc.testName}-secret`, branch: 'main' }
   const pub = new Y.Doc()
@@ -416,7 +415,7 @@ export const testFilterAuthorized = async tc => {
 }
 
 /**
- * A content message marks its org in memory at its stream clock, awareness does not. A flush raises
+ * A content message marks its org in memory at its stream clock, an auth check does not. A flush raises
  * the org's last-change clock (`org_last_change`) and stamps the org with the time the index learned
  * of it (`org_updated`) - but only when its clock went up: a lower or equal clock changes neither.
  *
@@ -426,30 +425,30 @@ export const testOrgIndexFlush = async tc => {
   await utils.createTestCase(tc)
   const o = `${tc.testName}-org`
   const quiet = `${tc.testName}-quiet`
-  await yhub.stream.addMessage({ org: quiet, docid: 'd', branch: 'main' }, { type: 'awareness:v1', update: presence() })
+  await yhub.stream.addMessage({ org: quiet, docid: 'd', branch: 'main' }, utils.nopMessage)
   const ydoc = new Y.Doc()
   const t1 = await appendEdit({ org: o, docid: 'a', branch: 'main' }, ydoc, () => ydoc.get().insert(0, 'hello'))
   t.assert(yhub.stream._orgUpdates.get(o) === t1, 'collected in memory at the stream clock')
-  await stream.flushOrgUpdates(yhub.stream)
+  await global.flushOrgUpdates(yhub.stream)
   t.assert(yhub.stream._orgUpdates.size === 0, 'cleared by the flush')
   t.assert(Number(await redis.hGet(orgLastChangeKey, o)) === t1)
   const learned1 = /** @type {number} */ (await learnedOf(o))
-  t.assert(learned1 >= t1, 'stamped when the index learned of it')
-  t.assert(await redis.hGet(orgLastChangeKey, quiet) == null && await learnedOf(quiet) === null, 'awareness does not mark the org')
+  t.assert(learned1 >= t1 * 1000, 'stamped when the index learned of it')
+  t.assert(await redis.hGet(orgLastChangeKey, quiet) == null && await learnedOf(quiet) === null, 'an auth check does not mark the org')
   await promise.wait(5)
   const other = new Y.Doc()
   const t2 = await appendEdit({ org: o, docid: 'b', branch: 'main' }, other, () => other.get().insert(0, 'x'))
-  await stream.flushOrgUpdates(yhub.stream)
+  await global.flushOrgUpdates(yhub.stream)
   const learned2 = /** @type {number} */ (await learnedOf(o))
   t.assert(t2 > t1 && Number(await redis.hGet(orgLastChangeKey, o)) === t2 && learned2 > learned1, 'the last change over all documents of the org, stamped anew')
   await promise.wait(5)
   for (const tLower of [t1, t2]) {
-    stream.markOrgUpdated(yhub.stream, o, tLower)
-    await stream.flushOrgUpdates(yhub.stream)
+    global.markOrgUpdated(yhub.stream, o, tLower)
+    await global.flushOrgUpdates(yhub.stream)
   }
   t.assert(Number(await redis.hGet(orgLastChangeKey, o)) === t2 && await learnedOf(o) === learned2, 'a lower or equal clock restamps nothing')
-  const members = (await redis.zRange(orgIndexKey, 0, -1)).filter(m => stream.decodeOrgUpdatedMember(m).org === o)
-  t.compare(members, [stream.encodeOrgUpdatedMember(o, t2)], 'one member per org - the restamp swapped it')
+  const members = (await redis.zRange(orgIndexKey, 0, -1)).filter(m => global.decodeOrgUpdatedMember(m).org === o)
+  t.compare(members, [global.encodeOrgUpdatedMember(o, t2)], 'one member per org - the restamp swapped it')
 }
 
 /**
@@ -461,25 +460,25 @@ export const testOrgIndexFlush = async tc => {
 export const testOrgIndexFlushFailure = async tc => {
   await utils.createTestCase(tc)
   const o = `${tc.testName}-org`
-  const tm = await yhub.stream.getTime()
+  const tm = await globalTime()
   const anyRedis = /** @type {any} */ (redis)
   anyRedis.updateOrgs = () => promise.reject(new Error('redis down'))
   try {
-    stream.markOrgUpdated(yhub.stream, o, tm)
-    await stream.flushOrgUpdates(yhub.stream)
+    global.markOrgUpdated(yhub.stream, o, tm)
+    await global.flushOrgUpdates(yhub.stream)
   } finally {
     delete anyRedis.updateOrgs
   }
   t.assert(yhub.stream._orgUpdates.get(o) === tm, 'merged back')
   Object.defineProperty(redis, 'isReady', { value: false, configurable: true })
   try {
-    await stream.flushOrgUpdates(yhub.stream)
+    await global.flushOrgUpdates(yhub.stream)
   } finally {
     delete anyRedis.isReady
   }
   // the shared redis keeps the orgs of earlier runs
   t.assert(yhub.stream._orgUpdates.get(o) === tm && Number(await redis.hGet(orgLastChangeKey, o) ?? 0) < tm, 'not sent while redis is not ready - merged back')
-  await stream.flushOrgUpdates(yhub.stream)
+  await global.flushOrgUpdates(yhub.stream)
   t.assert(Number(await redis.hGet(orgLastChangeKey, o)) === tm && await learnedOf(o) !== null, 'written by the next flush')
 }
 
@@ -501,7 +500,7 @@ export const testOrgIndexRepair = async tc => {
     yhub.stream._orgUpdates.delete(lost)
     const other = new Y.Doc()
     await appendEdit({ org: known, docid: 'a', branch: 'main' }, other, () => other.get().insert(0, 'hello'))
-    await stream.flushOrgUpdates(yhub.stream)
+    await global.flushOrgUpdates(yhub.stream)
     const learned = await learnedOf(known)
     // the shared redis keeps the orgs of earlier runs
     const lostBefore = (await learnedOf(lost)) ?? 0
@@ -515,7 +514,7 @@ export const testOrgIndexRepair = async tc => {
     const ydoc = new Y.Doc()
     ydoc.get().insert(0, 'x')
     await yhub.unsafePersistDoc(docRef, Y.encodeStateAsUpdate(ydoc), {})
-    const created = stream.redisClockToMs((await yhub.persistence.retrieveDoc(docRef, {})).lastClock)
+    const created = redisClockToMs((await yhub.persistence.retrieveDoc(docRef, {})).lastClock)
     t.assert(!yhub.stream._orgUpdates.has(docRef.org) && Number(await redis.hGet(orgLastChangeKey, docRef.org)) === created)
   })
   await t.groupAsync('destroy flushes', async () => {
@@ -526,9 +525,9 @@ export const testOrgIndexRepair = async tc => {
     const update = Y.encodeStateAsUpdate(ydoc)
     const id = await hub.stream.addMessage({ org: o, docid: 'a', branch: 'main' }, { type: 'ydoc:update:v1', update, contentmap: createContentMap(Y.createContentIdsFromUpdate(update), 'user1', []) })
     await hub.destroy()
-    t.assert(Number(await redis.hGet(orgLastChangeKey, o)) === stream.redisClockToMs(id))
+    t.assert(Number(await redis.hGet(orgLastChangeKey, o)) === redisClockToMs(id))
     // a mark after destroy (a write that finished late) is dropped - no timer against the closed client
-    stream.markOrgUpdated(hub.stream, o, stream.redisClockToMs(id) + 1)
+    global.markOrgUpdated(hub.stream, o, redisClockToMs(id) + 1)
     t.assert(hub.stream._orgUpdatesTimeout === null && hub.stream._orgUpdates.size === 0, 'dropped after destroy')
     // a write still waiting for redis when destroy starts (the server does not await its writes) -
     // its mark reaches the final flush
@@ -536,7 +535,7 @@ export const testOrgIndexRepair = async tc => {
     const inflight = `${tc.testName}-inflight`
     const pending = s.addMessage({ org: inflight, docid: 'a', branch: 'main' }, { type: 'ydoc:update:v1', update, contentmap: createContentMap(Y.createContentIdsFromUpdate(update), 'user1', []) })
     await s.destroy()
-    t.assert(Number(await redis.hGet(orgLastChangeKey, inflight)) === stream.redisClockToMs(await pending), 'a write in flight is flushed by destroy')
+    t.assert(Number(await redis.hGet(orgLastChangeKey, inflight)) === redisClockToMs(await pending), 'a write in flight is flushed by destroy')
   })
 }
 
@@ -550,8 +549,8 @@ export const testOrgIndexRepair = async tc => {
 export const testUpdatedOrgsListing = async tc => {
   await utils.createTestCase(tc)
   // the marks of earlier tests must not be stamped after `since`
-  await stream.flushOrgUpdates(yhub.stream)
-  const since = (await yhub.stream.getTime()) - 1
+  await global.flushOrgUpdates(yhub.stream)
+  const since = (await globalTime()) - 1
   const orgs = ['a', 'b'].map(s => `${tc.testName}-${s}`)
   /**
    * @type {Array<number>}
@@ -560,11 +559,12 @@ export const testUpdatedOrgsListing = async tc => {
   for (const o of orgs) {
     const ydoc = new Y.Doc()
     ts.push(await appendEdit({ org: o, docid: 'd', branch: 'main' }, ydoc, () => ydoc.get().insert(0, 'x')))
-    await stream.flushOrgUpdates(yhub.stream)
+    await global.flushOrgUpdates(yhub.stream)
     await promise.wait(5)
   }
-  const learned = await promise.all(orgs.map(o => learnedOf(o)))
+  const learned = (await promise.all(orgs.map(o => learnedOf(o)))).map(stamp => global.encodeLearnClock(/** @type {number} */ (stamp)))
   const host = `localhost:${authPort}`
+  // `since` is a plain ms here, the cursor of earlier releases: it is read as `<ms>-0`
   const page = await get(`/updated/v1?since=${since}`, { host, user: 'reader' })
   t.assert(page.status === 200)
   t.compare(page.body, { orgs: orgs.map((org, i) => ({ org, t: ts[i] })), next: learned[1] }, "orgs: '*' - both orgs, oldest first")
@@ -572,7 +572,10 @@ export const testUpdatedOrgsListing = async tc => {
   t.compare((await get(`/updated/v1?since=${since}`, { host, user: 'reader', json: true })).body, page.body, 'json mode')
   t.compare((await get(`/updated/v1?since=${learned[1]}`, { host, user: 'reader' })).body, { orgs: [], next: learned[1] }, 'next === since: caught up')
   t.compare((await get(`/updated/v1?since=${since}`, { host, user: `orgs=${orgs[0]},${tc.testName}-unknown` })).body, { orgs: [{ org: orgs[0], t: ts[0] }], next: learned[0] }, 'a list - only the listed orgs')
-  t.compare(await yhub.stream.getUpdatedOrgs({ since, orgs: [] }), { orgs: [], next: since }, 'an empty list - no org')
+  t.compare(await yhub.stream.getUpdatedOrgs({ since: `${since}`, orgs: [] }), { orgs: [], next: `${since}-0` }, 'an empty list - no org')
+  for (const invalid of ['x', '1-', '1-1000', '-1', '1.5']) {
+    t.assert((await get(`/updated/v1?since=${invalid}`, { host, user: 'reader' })).status === 400, `since=${invalid} is no learn clock`)
+  }
   const noOrgs = await get(`/updated/v1?since=${since}`, { host, user: 'nobody' })
   t.assert(noOrgs.status === 403 && noOrgs.body.code === 'missing-permission' && noOrgs.body.required === undefined, 'no orgs facet - refused, without `required`')
   t.assert((await get(`/updated/v1?since=${since}`, { host, user: 'noglobal' })).status === 403, 'no global grant')
@@ -593,93 +596,92 @@ export const testUpdatedOrgsListing = async tc => {
 export const testUpdatedOrgsLateChange = async tc => {
   await utils.createTestCase(tc)
   const host = `localhost:${authPort}`
-  await stream.flushOrgUpdates(yhub.stream)
-  const now = await yhub.stream.getTime()
+  await global.flushOrgUpdates(yhub.stream)
+  const now = await globalTime()
   const early = `${tc.testName}-early`
   const late = `${tc.testName}-late`
-  await stream.writeOrgsUpdated(yhub.stream, new Map([[early, now - 1000]]))
+  await global.writeOrgsUpdated(yhub.stream, new Map([[early, now - 1000]]))
   await promise.wait(2)
   const p1 = (await get(`/updated/v1?since=${now - 1}`, { host, user: 'reader' })).body
   t.compare(p1.orgs, [{ org: early, t: now - 1000 }])
   // arrives after the cursor moved on, with a change clock far behind it
-  await stream.writeOrgsUpdated(yhub.stream, new Map([[late, now - 2000]]))
+  await global.writeOrgsUpdated(yhub.stream, new Map([[late, now - 2000]]))
   await promise.wait(2)
   const p2 = (await get(`/updated/v1?since=${p1.next}`, { host, user: 'reader' })).body
   t.compare(p2.orgs, [{ org: late, t: now - 2000 }], 'listed after the cursor, at its own clock')
-  t.assert(p2.next > p1.next)
+  t.assert(global.decodeLearnClock(p2.next) > global.decodeLearnClock(p1.next))
   const ahead = await stream.createStream({ ...yhub.conf, redis: { ...yhub.conf.redis, prefix: `${yhub.stream.prefix}:${tc.testName}` } })
   try {
     const future = `${tc.testName}-future`
     const stepped = `${tc.testName}-stepped`
-    await ahead.redis.zAdd(ahead.orgUpdatedKey, { value: stream.encodeOrgUpdatedMember(future, now), score: now + 60000 })
+    const futureStamp = (now + 60000) * 1000
+    await ahead.redis.zAdd(ahead.orgUpdatedKey, { value: global.encodeOrgUpdatedMember(future, now), score: futureStamp })
     await ahead.redis.hSet(ahead.orgLastChangeKey, future, String(now))
-    const p3 = await ahead.getUpdatedOrgs({ since: now, orgs: '*' })
+    const p3 = await ahead.getUpdatedOrgs({ since: `${now}`, orgs: '*' })
     t.compare(p3.orgs, [{ org: future, t: now }], 'a stamp ahead of the read is listed')
-    t.assert(p3.next >= now && p3.next < now + 60000, 'but next stays before the millisecond of the read')
+    t.assert(global.decodeLearnClock(p3.next) >= now * 1000 && global.decodeLearnClock(p3.next) < futureStamp, 'but next stays before the millisecond of the read')
     t.compare((await ahead.getUpdatedOrgs({ since: p3.next, orgs: '*' })).orgs, [{ org: future, t: now }], 'so it is listed again')
-    await stream.writeOrgsUpdated(ahead, new Map([[stepped, now]]))
-    t.assert(await ahead.redis.zScore(ahead.orgUpdatedKey, stream.encodeOrgUpdatedMember(stepped, now)) === now + 60001, 'a clock behind the latest stamp - stamped past it')
+    await global.writeOrgsUpdated(ahead, new Map([[stepped, now]]))
+    t.assert(await ahead.redis.zScore(ahead.orgUpdatedKey, global.encodeOrgUpdatedMember(stepped, now)) === futureStamp + 1, 'a clock behind the latest stamp - stamped past it')
     // after a step a stream's clock runs ahead of redis's - the org-level listing shows the change
     // only once the clock passed it, so the cursor must not pass the org before then
     const streamAhead = `${tc.testName}-stream-ahead`
-    await stream.writeOrgsUpdated(ahead, new Map([[streamAhead, now + 120000]]))
-    t.assert(await ahead.redis.zScore(ahead.orgUpdatedKey, stream.encodeOrgUpdatedMember(streamAhead, now + 120000)) === now + 120000, 'a change clock ahead of every stamp - stamped at it')
-    const p4 = await ahead.getUpdatedOrgs({ since: now + 60001, orgs: '*' })
+    await global.writeOrgsUpdated(ahead, new Map([[streamAhead, now + 120000]]))
+    t.assert(await ahead.redis.zScore(ahead.orgUpdatedKey, global.encodeOrgUpdatedMember(streamAhead, now + 120000)) === (now + 120000) * 1000, 'a change clock ahead of every stamp - stamped at it')
+    const p4 = await ahead.getUpdatedOrgs({ since: global.encodeLearnClock(futureStamp + 1), orgs: '*' })
     t.compare(p4.orgs, [{ org: streamAhead, t: now + 120000 }])
-    t.assert(p4.next < now + 120000, 'and next stays before it')
+    t.assert(global.decodeLearnClock(p4.next) < (now + 120000) * 1000, 'and next stays before it')
   } finally {
-    await ahead.redis.del([ahead.orgUpdatedKey, ahead.orgLastChangeKey, ahead.workerStreamName])
+    await utils.deleteKeys(`${ahead.prefix}:*`)
     await ahead.destroy()
   }
 }
 
 /**
- * Orgs learned in the same millisecond are never split across pages - `limit` is soft. One flush
- * stamps all its orgs alike. Both for `orgs: '*'` (a range read of the index) and for a list (the
- * listed orgs' entries).
+ * Every org has a learn stamp of its own - the orgs of one flush too, in the order of the flush -
+ * so a page holds exactly `limit` orgs and the next one goes on behind it. Both for `orgs: '*'`
+ * (a range read of the index) and for a list (the listed orgs' entries).
  *
  * @param {t.TestCase} tc
  */
-export const testUpdatedOrgsPagesNeverSplitAMillisecond = async tc => {
+export const testUpdatedOrgsLimitIsExact = async tc => {
   await utils.createTestCase(tc)
-  await stream.flushOrgUpdates(yhub.stream)
-  const tm = (await yhub.stream.getTime()) - 1
+  await global.flushOrgUpdates(yhub.stream)
+  const tm = (await globalTime()) - 1
   const orgs = ['x', 'y', 'z'].map(s => `${tc.testName}-${s}`)
-  await stream.writeOrgsUpdated(yhub.stream, new Map([[orgs[0], tm], [orgs[1], tm]]))
-  await stream.writeOrgsUpdated(yhub.stream, new Map([[orgs[2], tm + 1]]))
+  await global.writeOrgsUpdated(yhub.stream, new Map([[orgs[0], tm], [orgs[1], tm]]))
+  await global.writeOrgsUpdated(yhub.stream, new Map([[orgs[2], tm + 1]]))
   await promise.wait(2)
   const [lx, ly, lz] = /** @type {Array<number>} */ (await promise.all(orgs.map(o => learnedOf(o))))
-  t.assert(lx === ly && lz > lx, 'one flush, one learned millisecond - the next flush strictly after it, even within the same millisecond')
+  t.assert(ly === lx + 1 && lz > ly, 'one flush, one stamp per org - the next flush strictly after it, even within the same millisecond')
   const host = `localhost:${authPort}`
   for (const user of ['reader', `orgs=${orgs.join(',')}`]) {
     await t.groupAsync(user, async () => {
-      const p1 = (await get(`/updated/v1?since=${lx - 1}&limit=1`, { host, user })).body
-      t.compare(p1.orgs.map((/** @type {{ org: string }} */ o) => o.org).sort(), [orgs[0], orgs[1]], 'the millisecond at the end is read whole')
-      t.assert(p1.next === lx)
+      const p1 = (await get(`/updated/v1?since=${global.encodeLearnClock(lx - 1)}&limit=1`, { host, user })).body
+      t.compare(p1, { orgs: [{ org: orgs[0], t: tm }], next: global.encodeLearnClock(lx) }, 'the page ends inside the flush')
       const p2 = (await get(`/updated/v1?since=${p1.next}&limit=1`, { host, user })).body
-      t.compare(p2, { orgs: [{ org: orgs[2], t: tm + 1 }], next: lz })
+      t.compare(p2, { orgs: [{ org: orgs[1], t: tm }], next: global.encodeLearnClock(ly) })
       const p3 = (await get(`/updated/v1?since=${p2.next}&limit=1`, { host, user })).body
-      t.compare(p3, { orgs: [], next: lz }, 'caught up')
+      t.compare(p3, { orgs: [{ org: orgs[2], t: tm + 1 }], next: global.encodeLearnClock(lz) })
+      const p4 = (await get(`/updated/v1?since=${p3.next}&limit=1`, { host, user })).body
+      t.compare(p4, { orgs: [], next: p3.next }, 'caught up')
     })
   }
 }
 
 /**
- * Without `limit` one page lists up to 10000 orgs learned after `since`. Each org is stamped in a
- * millisecond of its own, so it is the large default, not a whole millisecond, that keeps them on
- * one page.
+ * Without `limit` one page lists up to 10000 orgs learned after `since`, and an explicit limit
+ * pages them, although one flush wrote them all.
  *
  * @param {t.TestCase} tc
  */
 export const testUpdatedOrgsDefaultLimit = async tc => {
   await utils.createTestCase(tc)
-  await stream.flushOrgUpdates(yhub.stream)
-  const since = (await yhub.stream.getTime()) - 1
+  await global.flushOrgUpdates(yhub.stream)
+  const since = (await globalTime()) - 1
   const orgs = array.unfold(101, i => `${tc.testName}-${i}`)
-  for (const o of orgs) {
-    await stream.writeOrgsUpdated(yhub.stream, new Map([[o, since]]))
-    await promise.wait(1)
-  }
+  await global.writeOrgsUpdated(yhub.stream, new Map(orgs.map(o => [o, since])))
+  await promise.wait(2)
   const host = `localhost:${authPort}`
   /**
    * @param {string} query

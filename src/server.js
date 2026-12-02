@@ -15,6 +15,7 @@ import { originAllowed, resolveCors } from './cors.js'
 import { parseCustomAttributionsParam } from './builtin-api.js'
 import { endpointPermission } from './permissions.js'
 import { isComputeQueueFull } from './compute.js'
+import { writeAwareness, removeAwareness, encodeAwarenessUpdate } from './redis/awareness.js'
 import { logger } from './logger.js'
 
 const log = logger.child({ module: 'ws' })
@@ -163,14 +164,25 @@ let _idCnt = 0
  */
 
 /**
- * The frames a stream batch encodes to, shared by every connection it is fanned out to (`_runSub`
- * hands subscribers at the same clock the same array), so the ydoc and awareness merges run once
- * per batch. `undefined` = not computed yet, `null` = the batch has no such messages. Weak: an
- * entry lives exactly as long as its batch.
+ * The frame a batch encodes to - of stream messages or of awareness entries - shared by every
+ * connection it is fanned out to (subscribers at the same cursor are handed the same array), so
+ * the merge runs once per batch. `null` = the batch has nothing to send. Weak: an entry lives
+ * exactly as long as its batch.
  *
- * @type {WeakMap<Array<import('./types.js').Message>, { sync?: Uint8Array<ArrayBuffer>|null, awareness?: Uint8Array<ArrayBuffer>|null }>}
+ * @type {WeakMap<Array<any>, Uint8Array<ArrayBuffer>|null>}
  */
 const batchFrames = new WeakMap()
+
+/**
+ * @template Item
+ * @param {Array<Item>} batch
+ * @param {(batch: Array<Item>) => Uint8Array<ArrayBuffer>|null} encode
+ */
+const batchFrame = (batch, encode) => {
+  let frame = batchFrames.get(batch)
+  if (frame === undefined) batchFrames.set(batch, frame = encode(batch))
+  return frame
+}
 
 /**
  * @implements SSubscriber
@@ -236,13 +248,22 @@ export class WSUser {
     this.userid = authInfo?.userid ?? null
     this.customAttributions = customAttributions
     /**
+     * The awareness client id of this connection, removed when it closes.
+     *
      * @type {number|null}
      */
     this.awarenessId = null
-    this.awarenessLastClock = 0
     this.isClosed = false
     this.isDestroyed = false
+    /**
+     * The cursors of this subscriber (see `redis/subscriptions.js`), set by the initial sync.
+     * `awarenessClock` stays null for a connection that may not read awareness.
+     */
     this.lastReceivedClock = '0'
+    /**
+     * @type {number|null}
+     */
+    this.awarenessClock = null
     /**
      * How far the sync handshake got - one of the `WSUser.syncStep*` constants.
      *
@@ -282,9 +303,8 @@ export class WSUser {
       ms.forEach(message => {
         switch (message.type) {
           case 'ydoc:update:v1':
-          case 'awareness:v1':
           case 'prune:v1': {
-            // data is encoded once per batch below; prune is a history-pruning directive that
+            // updates are encoded once per batch below; prune is a history-pruning directive that
             // affects persisted history only, nothing to relay to clients
             break
           }
@@ -309,23 +329,26 @@ export class WSUser {
           }
         }
       })
-      let frames = batchFrames.get(ms)
-      if (frames === undefined) batchFrames.set(ms, frames = {})
-      if (frames.sync === undefined) {
+      // ydoc fan-out needs no gate: ydoc read is an upgrade invariant, maintained by recheckAuth
+      const frame = batchFrame(ms, ms => {
         const ydocUpdates = ms.flatMap(m => m.type === 'ydoc:update:v1' ? [m.update] : [])
-        frames.sync = ydocUpdates.length > 0 ? protocol.encodeSyncUpdate(mergeUpdates(false, ydocUpdates)) : null
-      }
-      frames.sync !== null && this.sendData(frames.sync)
-      // presence is relayed only when this connection may receive it (ydoc fan-out needs no
-      // gate: ydoc read is an upgrade invariant, maintained by recheckAuth)
-      if (this.permissions.awareness[1] === 'r') {
-        if (frames.awareness === undefined) {
-          const awarenessUpdates = ms.flatMap(m => m.type === 'awareness:v1' ? [m.update] : [])
-          frames.awareness = awarenessUpdates.length > 0 ? protocol.mergeAwarenessUpdates(awarenessUpdates) : null
-        }
-        frames.awareness !== null && this.sendData(frames.awareness)
-      }
+        return ydocUpdates.length > 0 ? protocol.encodeSyncUpdate(mergeUpdates(false, ydocUpdates)) : null
+      })
+      frame !== null && this.sendData(frame)
     }
+  }
+
+  /**
+   * Presence is relayed only to a connection that may receive it: only such a connection follows
+   * awareness (see `initialSync`).
+   *
+   * @param {import('./types.js').DocRef} _docRef
+   * @param {Array<import('./redis/awareness.js').AwarenessEntry>} entries
+   */
+  onAwareness (_docRef, entries) {
+    if (this.permissions.awareness[1] !== 'r') return
+    const frame = batchFrame(entries, entries => protocol.encodeAwarenessMessage(encodeAwarenessUpdate(entries)))
+    frame !== null && this.sendData(frame)
   }
 
   /**
@@ -411,8 +434,8 @@ export class WSUser {
 
   /**
    * Disconnect because the document was deleted. Drops `awarenessId` first: `destroy` would
-   * otherwise announce this client's awareness departure, and that write would re-create the
-   * stream key the deletion just cleared and enqueue another compact task for a dead document.
+   * otherwise announce this client's awareness departure, to a document whose connections are all
+   * closed like this one.
    */
   closeDocDeleted () {
     this.awarenessId = null
@@ -433,8 +456,8 @@ export class WSUser {
       this.isDestroyed = true
       this.keepAliveTimeout !== null && clearTimeout(this.keepAliveTimeout)
       this.yhub.stream.unsubscribe(this.docRef, this)
-      this.awarenessId && this.yhub.stream.addMessage(this.docRef, { type: 'awareness:v1', update: protocol.encodeAwarenessUserDisconnected(this.awarenessId, this.awarenessLastClock) }).catch(err => {
-        this.log.error({ err }, 'error adding message to redis')
+      this.awarenessId !== null && removeAwareness(this.yhub.stream, this.docRef, this.awarenessId).catch(err => {
+        this.log.error({ err }, 'error removing awareness from redis')
       })
       if (!this.isClosed) {
         this.ws?.close()
@@ -445,8 +468,8 @@ export class WSUser {
 
 /**
  * Answer the client's sync step 1 (its state vector `clientSv`): send a connection that may
- * write our own sync step 1, then the part of the document the client lacks as sync step 2,
- * then subscribe to the stream.
+ * write our own sync step 1, then the part of the document the client lacks as sync step 2 and
+ * the clients that are present, then follow the document from the clocks that were read.
  *
  * Step 1 goes first, so the client answers it before it applied our step 2: a client without
  * state answers with an empty update. A client that already holds the document still re-sends
@@ -504,6 +527,7 @@ const initialSync = async (user, clientSv) => {
     // would leak it: `destroy` unsubscribed before there was anything to unsubscribe
     if (user.isDestroyed) return
     user.lastReceivedClock = doctable.streamClock
+    user.awarenessClock = doctable.awarenessClock
     user.yhub.stream.subscribe(user.docRef, user)
     user.keepAlive()
   } catch (err) {
@@ -678,13 +702,10 @@ const registerWebsocketServer = (server, prefix, cors) => {
             if (user.syncStep === WSUser.syncStepNone || user.permissions.awareness[2] !== 'u') return
             const update = decoding.readVarUint8Array(decoder)
             const awDecoder = decoding.createDecoder(update)
-            const alen = decoding.readVarUint(awDecoder) // number of awareness updates
-            const awId = decoding.readVarUint(awDecoder)
-            if (alen === 1 && (user.awarenessId === null || user.awarenessId === awId)) { // only update awareness if len=1
-              user.awarenessId = awId
-              user.awarenessLastClock = decoding.readVarUint(awDecoder)
-            }
-            yhub.stream.addMessage(user.docRef, { type: 'awareness:v1', update }).catch(handleErr)
+            // an update of one entry is the client's own state: its id is what `destroy` removes
+            if (user.awarenessId === null && decoding.readVarUint(awDecoder) === 1) user.awarenessId = decoding.readVarUint(awDecoder)
+            // every state is stamped with the connection's userid - null for an anonymous one
+            writeAwareness(yhub.stream, user.docRef, update, user.userid).catch(handleErr)
             break
           }
         }

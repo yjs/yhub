@@ -3,7 +3,6 @@
 import postgres from 'postgres'
 import * as env from 'lib0/environment'
 import { Client as S3Client } from 'minio'
-import { createClient as createRedisClient } from 'redis'
 import { logger, describeUrl } from '../src/logger.js'
 
 const log = logger.child({ module: 'init-db' })
@@ -183,22 +182,6 @@ if (s3Bucket) {
   await initS3Bucket(s3client, s3Bucket)
   if (s3TestBucket) {
     await initS3Bucket(s3client, s3TestBucket)
-  }
-}
-
-const redisUrl = env.getConf('redis') || null
-const prefix = env.getConf('redis-prefix') || 'yhub'
-const redisWorkerStreamName = prefix + ':worker'
-if (redisUrl) {
-  const redis = createRedisClient({ url: redisUrl })
-  await redis.connect()
-  try {
-    await redis.xGroupCreate(redisWorkerStreamName, redisWorkerStreamName, '0', { MKSTREAM: true })
-    log.info({ redisWorkerStreamName }, 'successfully created redis worker stream and group')
-  } catch (err) {
-    // the group already exists - anything else must fail the initialization
-    if (!/BUSYGROUP/.test(/** @type {Error} */ (err).message)) throw err
-    log.info({ redisWorkerStreamName }, 'redis worker stream and group already exist')
   }
 }
 

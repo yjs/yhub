@@ -14,6 +14,7 @@
     "start:worker": "npm run dev:up && bash -o pipefail -c 'node --env-file .env ./bin/worker.js | pino-pretty -S'",
     "start:dbs": "npm run dev:up",
     "start:init": "bash -o pipefail -c 'node --env-file .env ./bin/init-db.js | pino-pretty -S'",
+    "start:migrate-redis": "bash -o pipefail -c 'node --env-file .env ./bin/migrate-redis.js | pino-pretty -S'",
     "start:standalone": "docker build -f docker-standalone/Dockerfile -t yhub-standalone . && bash -o pipefail -c 'docker run --rm -p 4400:4400 yhub-standalone 2>&1 | pino-pretty -S'",
     "dev:env": "node scripts/dev-env.js",
     "dev:up": "node scripts/dev-env.js --up",
@@ -25,6 +26,8 @@
     "lint": "standard && tsc --skipLibCheck",
     "pretest": "node scripts/dev-env.js --up",
     "test": "bash -o pipefail -c 'FORCE_COLOR=true node --expose-gc --max-old-space-size=8192 --env-file .env --env-file-if-exists .env.testing tests/index.js \"$@\" | pino-pretty -S -L debug' --",
+    "test:cluster": "TEST_CLUSTER=true npm test --",
+    "test:sentinel": "TEST_SENTINEL=true npm test --",
     "debug:test": "bash -o pipefail -c 'FORCE_COLOR=true node --expose-gc --max-old-space-size=8192 --env-file .env --env-file-if-exists .env.testing --inspect-brk tests/index.js \"$@\" | pino-pretty -S' --",
     "preversion": "npm run lint && npm run dist",
     "clean": "rm -rf **/dist "
@@ -80,7 +83,7 @@
     "minio": "^8.0.7",
     "pino": "^10.3.1",
     "postgres": "^3.4.3",
-    "redis": "^5.10.0",
+    "redis": "^6.4.0",
     "uws": "github:uNetworking/uWebSockets.js#v20.69.0"
   },
   "engines": {

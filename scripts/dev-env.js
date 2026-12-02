@@ -11,6 +11,8 @@
  *
  *   node scripts/dev-env.js            # ensure an allocation, write .env
  *   node scripts/dev-env.js --up       # ... + start the dev infrastructure + init databases
+ *   node scripts/dev-env.js --up --cluster  # ... + a redis cluster (also with TEST_CLUSTER=true)
+ *   node scripts/dev-env.js --up --sentinel # ... + a primary, a replica and three sentinels (also with TEST_SENTINEL=true)
  *   node scripts/dev-env.js --down     # stop the dev infrastructure (keeps volumes)
  *   node scripts/dev-env.js --release  # stop, drop volumes, give the port block back
  *   node scripts/dev-env.js --force    # re-derive and rewrite even if .env is still valid
@@ -25,6 +27,7 @@ import * as env from 'lib0/environment'
 import * as fnv1a from 'lib0/hash/fnv1a'
 import * as number from 'lib0/number'
 import * as promise from 'lib0/promise'
+import { createClient } from 'redis'
 
 const root = path.resolve(import.meta.dirname, '..')
 const blockSize = 16
@@ -122,6 +125,14 @@ prevBase != null && prevBase !== base && release(prevBase)
 
 const project = `yhub-${path.basename(root).toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${base}`
 const postgresUrl = `postgres://yhub:yhub@localhost:${base + 1}/yhub`
+// the block is taken: the three nodes of the redis cluster (`npm run test:cluster`) get the same
+// offsets in a range of their own, which no block reaches
+const clusterPorts = [0, 1, 2].map(i => base + 10000 + i)
+const withCluster = env.hasParam('--cluster') || env.getConf('test-cluster') === 'true'
+// the primary, its replica and the three sentinels of `npm run test:sentinel`, in the same range
+const sentinelPorts = [0, 1, 2, 3, 4].map(i => base + 10010 + i)
+const withSentinel = env.hasParam('--sentinel') || env.getConf('test-sentinel') === 'true'
+const profiles = [...(withCluster ? ['--profile', 'cluster'] : []), ...(withSentinel ? ['--profile', 'sentinel'] : [])]
 
 writeEnv([
   ['YHUB_PORT_BASE', base],
@@ -136,6 +147,13 @@ writeEnv([
   ['PORT', base],
   ['TEST_PORT', base + 8],
   ['REDIS', `redis://localhost:${base + 2}`],
+  ...clusterPorts.map((port, i) => /** @type {[string, number]} */ ([`REDIS_CLUSTER_PORT_${i}`, port])),
+  // the password is the one compose.yaml gives the nodes
+  ['REDIS_CLUSTER_URL', `redis://:yhub-dev@localhost:${clusterPorts[0]}`],
+  ...sentinelPorts.map((port, i) => /** @type {[string, number]} */ ([`REDIS_SENTINEL_PORT_${i}`, port])),
+  // one of the sentinels, with the password of the nodes - the sentinels have their own
+  ['REDIS_SENTINEL_URL', `redis://:yhub-dev@localhost:${sentinelPorts[2]}`],
+  ['REDIS_SENTINEL_PASSWORD', 'yhub-dev-sentinel'],
   ['POSTGRES', postgresUrl],
   ['POSTGRES_TESTING', `${postgresUrl}-testing`],
   ['S3_ENDPOINT', 'localhost'],
@@ -147,6 +165,40 @@ writeEnv([
  */
 const compose = args =>
   execFileSync('docker', ['compose', '--env-file', '.env', '-p', project, ...args], { cwd: root, stdio: 'inherit' })
+
+/**
+ * @return {Promise<boolean>} whether the redis cluster serves every slot
+ */
+const clusterReady = async () => {
+  const client = createClient({ url: `redis://:yhub-dev@localhost:${clusterPorts[0]}`, socket: { reconnectStrategy: false } })
+  client.on('error', () => {})
+  try {
+    await client.connect()
+    return /cluster_state:ok/.test(/** @type {string} */ (await client.sendCommand(['CLUSTER', 'INFO'])))
+  } catch (err) {
+    return false
+  } finally {
+    client.destroy()
+  }
+}
+
+/**
+ * @return {Promise<boolean>} whether every sentinel knows the master, its replica and the other
+ * two sentinels
+ */
+const sentinelReady = async () => (await promise.all(sentinelPorts.slice(2).map(async port => {
+  const client = createClient({ url: `redis://:yhub-dev-sentinel@localhost:${port}`, socket: { reconnectStrategy: false } })
+  client.on('error', () => {})
+  try {
+    await client.connect()
+    const master = /** @type {Record<string, string>} */ (await client.sendCommand(['SENTINEL', 'MASTER', 'yhub']))
+    return master.flags === 'master' && master['num-slaves'] === '1' && master['num-other-sentinels'] === '2'
+  } catch (err) {
+    return false
+  } finally {
+    client.destroy()
+  }
+}))).every(ok => ok)
 
 /**
  * @param {number} port
@@ -162,8 +214,10 @@ const canConnect = port => promise.create(resolve => {
 })
 
 if (env.hasParam('--up')) {
-  compose(['up', '-d', '--remove-orphans'])
+  compose([...profiles, 'up', '-d', '--remove-orphans'])
   await promise.untilAsync(async () => (await promise.all([base + 1, base + 2, base + 3].map(canConnect))).every(ok => ok), 60000, 250)
+  withCluster && await promise.untilAsync(clusterReady, 60000, 250)
+  withSentinel && await promise.untilAsync(sentinelReady, 60000, 250)
   // postgres and the s3 store accept connections before they serve requests. init-db is idempotent,
   // so retrying it is both the readiness check and the initialization.
   await promise.untilAsync(async () => {
@@ -176,10 +230,10 @@ if (env.hasParam('--up')) {
   }, 60000, 1000)
 }
 
-if (env.hasParam('--down')) compose(['down', '--remove-orphans'])
+if (env.hasParam('--down')) compose(['--profile', 'cluster', '--profile', 'sentinel', 'down', '--remove-orphans'])
 
 if (env.hasParam('--release')) {
-  compose(['down', '-v', '--remove-orphans'])
+  compose(['--profile', 'cluster', '--profile', 'sentinel', 'down', '-v', '--remove-orphans'])
   release(base)
 }
 

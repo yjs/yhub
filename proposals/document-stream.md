@@ -1,11 +1,12 @@
 # Document stream, awareness and sharded task queues
 
-- Status: reviewing
+- Status: testing
 - Created: 2026-11-21
-- Last updated: 2026-11-24
+- Last updated: 2026-12-02
 
-Nothing is implemented yet. The plan replaces the room stream, the global worker queue and the
-`XREAD` subscription loop.
+All six steps of §10 are implemented and not released yet. §12 says where the code is, what it
+decides beyond this plan, and what ran. The plan replaces the room stream, the global worker
+queue and the `XREAD` subscription loop.
 
 Already decided in review:
 - **§1 as a whole:** the three changes and the `{<org>}` hash tag. `auth:check` stays on the
@@ -53,7 +54,73 @@ Already decided in review:
   (§6.3). This is a stopgap. Once node-redis has the fixes of §11.3, we evaluate whether it can
   go.
 
-No question is open. Three issues in node-redis limit the plan on a cluster (§11.3).
+Decided with the implementation plan (2026-11-25):
+- **A pull that fails on a single node** is not repeated by itself, as on a cluster (§6.3). The
+  command connection's `ready` after a reconnect marks every subscribed document dirty. A pull
+  that fails while the connection stays up waits for the document's next notification.
+- **Ping interval:** a property of the stream next to `closeTimeout`, not a config option.
+- **Migration:** in place, on the single node the old release used. Moving a live deployment's
+  Redis data onto a new cluster is not covered: let the workers compact every document, then
+  start on the empty cluster.
+- **Module names:** `redis/global.js` holds every call on the `{orgs}` slot, and
+  `redis/org-tasks.js` every call on one org's task queue.
+
+Decided after the implementation (2026-12-01):
+- **Ping interval:** 5 s, whatever the lifetime. A server therefore needs a `minMessageLifetime`
+  of at least 20 s (§6.2). The test suite keeps its lifetime of 3 s and pings every 750 ms
+  instead (§12).
+- **No route check for an empty org name.** uWebSockets routes no path with an empty segment, so
+  the check could not be reached. `$org` stays in the schemas (§2).
+- **Step 6 is implemented:** every org has a learn stamp of its own, and the cursor of
+  `GET /updated/v1` is `ms-seq` (§5.8).
+- **The pulls share the command connection.** A server reads and writes through one connection,
+  so that one read returns everything that was written in a short interval. That is the design
+  (§6). A connection of its own for the pulls was tried and not adopted (§8.8).
+
+Decided after the benchmark suite ran (2026-12-02):
+- **A further subscriber starts a pull only when it lowers a known clock.** Before, every join
+  of an open document was followed by a pull that returned nothing. The join storms of the suite
+  found it (§6, §8.8).
+
+Decided with Sentinel support (2026-12-02):
+- **`redis.mode`** is `standalone` (the default), `cluster` or `sentinel`, and the redis config
+  is one shape per mode. It replaces `redis.cluster`, which was never released (§6.4, §12).
+- **With sentinels the url names one sentinel,** as it names one node on a cluster. Its user,
+  password and database are those of the Redis nodes in every mode (§6.4).
+- **Sentinel subscriptions are node-redis's,** as on a cluster. What its sentinel client does
+  not report is raised upstream, with no workaround in yhub (§6.4, §11.3).
+- **RESP3 is required.** yhub asks for it on every connection and exits at start if Redis
+  refuses it (§6.2).
+- **Subscriptions keep a connection of their own.** One connection for commands and
+  subscriptions was tried: Redis closes a subscribed connection when more than 32 MB of replies
+  wait for it (§6.2).
+- **`RedisInstance`:** one class per mode holds the client, its primaries and the transport of
+  its subscriptions. Nothing outside `redis/client.js` asks for the mode (§12).
+- **A pull that ends below a promised clock is repeated once** before the document's sockets are
+  closed (§6.1).
+- **`quarantine` moves the stream with `RENAMENX`,** so that a transaction which the sentinel
+  client sends twice keeps the quarantined stream (§9).
+- **yhub pings its sentinel connections** once a second and drops one that was silent for 3 s.
+  The client then asks another sentinel for the master (§6.4, §8.9).
+- **Reading from replicas is not fully supported, and stays so.** `sentinelOptions.replicaPoolSize`
+  is passed on to node-redis, and yhub logs a warning when it is set. What breaks is documented
+  as two known issues. Supporting replica reads needs a solution for both (§6.4, §8.9, §9).
+
+Decided in the release review (2026-12-02):
+- **A promise ends with the pull that reaches it, unless that pull ended on content.** An auth
+  check is trimmed without a trace, so a subscriber that joins after the trim closes nothing.
+  Content keeps its promise, so a subscriber that joins below lost content still closes the
+  document's sockets (§6.1).
+- **A notification at or below the known clock promises nothing** (§6.1).
+- **A document's first subscriber starts without a silence** (§6.1).
+- **The migration moves a stream and enqueues its task in one script,** so a run that broke off
+  is finished by the next one. The standalone image runs the migration each time it starts.
+- **On a cluster, a connected process does not exit when a node stays unreachable.** It keeps
+  trying, and its other shards work meanwhile. A process that is not connected yet still exits
+  after 1,000 attempts, like the process of a single node (§9, §11.3).
+
+No question is open (§11.1). Four issues in node-redis limit the plan on a cluster and with
+sentinels (§11.3).
 
 ## 1. Overview
 
@@ -78,10 +145,15 @@ contain braces. Keys follow the pattern `<p>:<kind>:{<tag>}…` that `doc_update
 
 **An org name is a nonempty string.** `{}` is no hash tag, so the keys of an org named `''` would
 fall into different slots (§8.7). `types.js` gets a lib0/schema for an org name, `$org`, that
-checks exactly this. Everything that takes an org name from outside parses it with `$org`: the
-websocket and REST routes, and `$docRef` and the other schemas that carry an org. A route answers
-an empty name with 400, like an empty `branch` today. This holds on a single node too, where the
-name works today.
+checks exactly this. Every schema that carries an org name parses it with `$org`: `$docRef`, the
+asset ids, the task schema and the global `orgs` facet. This holds on a single node too, where
+the name works today.
+
+The websocket and REST routes need no check. uWebSockets matches no route for a path with an
+empty segment, so `/api/ydoc/v1//doc` and the websocket route answer 404 before a handler runs
+(checked on the implementation). An earlier version of this section asked the routes for a 400.
+The first implementation had that check in both routes, two lines that no test could reach, and
+they are removed.
 
 **Per org, tag `{<org>}`:**
 
@@ -108,6 +180,10 @@ name works today.
 
 `room` disappears from the key names. [naming.md](./naming.md) §1 deferred that rename to a release
 with a migration, and this is that release. `quarantine_room` becomes `quarantine`.
+
+**The doc member.** Inside its org a document is named `<docid>:<branch>`, uri-encoded. This is
+the member of `doc_updated` (as before), the member of `compaction_disabled`, and the payload of a
+compact task. A task's org is the org of its queue.
 
 ## 3. The document stream
 
@@ -585,23 +661,80 @@ in one place only, the flush, which caps it with `min(t, TIME)` (§5.3):
 
 The model check covers loss, not timing. The timing is simulated (§8.5).
 
+### 5.8 Learn stamps in `org_updated`
+
+`updateOrgsScript` also writes the index behind `GET /updated/v1`, and step 6 changes its stamps.
+Before, a call stamped all of its orgs with one millisecond. A page could not end inside a flush,
+so `limit` was soft.
+
+- **Stamp.** `max(TIME_ms × 1000, latest stamp + 1)`, as for awareness (§4.2), and one more for
+  each further org of the call. Every org has a stamp of its own, and every stamp is higher than
+  all earlier ones.
+- **Never below `t`.** A stamp is at least `t × 1000`, as before. A stream clock can run ahead of
+  the `{orgs}` node, and the org-level listing shows a change only once the clock has passed it.
+  The orgs that follow in the same call are stamped after it.
+- **Cursor.** `since` and `next` are `ms-seq`, with `seq` below 1,000. A plain ms is read as
+  `ms-0`, so a cursor that an earlier release handed out stays valid.
+- **`limit` is exact.** A page is one range read with `LIMIT`. The second read of the
+  millisecond at the cut goes away.
+- **`next` still never names the millisecond of the read.** It is capped at the last stamp of
+  the millisecond before it, `TIME_ms × 1000 − 1`. The reason is unchanged: the org-level
+  listing ends before the current millisecond.
+- **Carry.** More than 1,000 orgs stamped in one millisecond carry into the ms part, as in
+  §4.2. The stamps then run ahead of the clock by 1 ms per 1,000 orgs, and the cap holds `next`
+  back until the clock has passed them.
+- **Migration.** The stamps that exist are ms. The migration multiplies them by 1,000 and gives
+  the orgs that shared one consecutive stamps, in the old order. It recognizes an old stamp by
+  its size: below 10^14, which as a new stamp would be a time before 1973. A run that goes on
+  where an earlier one broke off stamps after what that one wrote. A cursor from before the
+  upgrade lists the orgs that shared its millisecond again, and misses none.
+
+`yhub.stream.getUpdatedOrgs` takes and returns the same strings. `GET /updated/v1/{org}` keeps
+its cursor in ms and its soft limit.
+
 ## 6. `DocSubscriptions` (replaces `_runSub`)
 
 For each subscribed document it keeps the local subscribers, the known and the expected stream
 clock, and the known and the expected awareness stamp.
 
 - **First local subscriber:** `SSUBSCRIBE`, and on the ack mark the document dirty.
-- **Further local subscriber:** as today, the known clock drops to the subscriber's clock if that
-  is lower, and the document is marked dirty. The same holds for the awareness stamp.
-- **Notification:** it raises the expected clock. An expected clock past the known one marks the
-  document dirty.
+- **Further local subscriber:** the known clock drops to the subscriber's clock if that is lower,
+  and only then the stream is pulled. The same holds for the awareness stamp. A subscriber at or
+  above the known clocks starts no pull (see below).
+- **Notification:** a clock past the known one raises the expected clock and marks the document
+  dirty. A stream clock at or below the known one was read already and promises nothing (§6.1).
 - **Drain loop:** one loop takes the dirty set and issues one pull per document, never a second
   pull while one is in flight. It fans out with today's per-subscriber cursor filter, and runs
-  again while documents are dirty.
-- **Stream pull:** `XREAD` from the known id, without `BLOCK`.
+  again while documents are dirty. The implementation keeps these rules with one run per
+  document instead of one loop over all of them, so that a document whose shard does not answer
+  holds up no other document (§12).
+- **Stream pull:** `XREAD` from the known id, without `BLOCK`. It goes through the connection
+  that carries the server's writes, behind the writes sent before it. One pull therefore returns
+  everything that was written in a short interval, and the subscribers get it as one batch.
 - **Awareness pull:** the read script of §4.4 from the known stamp. The returned head becomes the
   known stamp.
 - **Last local subscriber leaves:** `SUNSUBSCRIBE`.
+
+**Why the pulls share the command connection.** A server is meant to receive all writes of a
+short interval in a single request. That is the design of the architecture, and one batch is
+what it looks like under a burst. A second connection that only the stream pull uses was tried
+and not adopted (§8.8). The cost is that a batch has no upper bound (§9).
+
+**Why a further subscriber pulls only below a known clock.**
+- **Below a known clock,** the server has pulled and handed out entries that the subscriber has
+  not seen. A pull from the subscriber's cursor reads them again.
+- **At or above the known clocks,** what the subscriber lacks is not pulled yet. The notification
+  that announces it starts a pull, and that pull serves every subscriber from its own cursor.
+  0.11.0 read nothing more for such a subscriber either: its loop went on from the known clock.
+- **The first subscriber that follows awareness** always pulls awareness. While no subscriber
+  follows it, an awareness notification starts no pull, so one may have gone by unused.
+- **Before (until 2026-12-02)** every further subscriber marked its document dirty. Every join
+  of an open document was then followed by an `XREAD` and an awareness read that returned
+  nothing, and by a pass over the document's subscribers. When 500 users joined five documents,
+  that was 5 % of the server's CPU (§8.8).
+- **What that pull did on the side:** it read the document once more. So it made up for a
+  notification that was lost shortly before the join, and it repeated a pull that had failed.
+  §6.1 relies on neither.
 
 ### 6.1 Subscribers that fell behind
 
@@ -611,18 +744,44 @@ sockets with 1013, the transient close code, and the clients connect and sync ag
 
 A server notices it in two ways:
 
-- **A pull ends below a promised clock.** A notification promised a clock, and a pull that started
-  after it ends below that clock. The entries were trimmed before this server read them, or a
-  failover lost them. The server closes the document's sockets.
+- **Two pulls end below a promised clock.** A notification promised a clock, and a pull that
+  started after it ends below that clock. The server pulls the document again, at once and from
+  the same clock, and hands out nothing of the pull that fell short. If the repeat reaches the
+  clock, nothing else happens. If it ends below the clock too, the entries were trimmed before
+  this server read them, or a failover lost them, and the server closes the document's sockets.
 - **Pub/sub was silent for longer than `minMessageLifetime`.** The pub/sub connection was down,
   so the server heard no notification, and a worker may have trimmed entries that the server
   never heard of. The server closes the sockets of every subscribed document. It reads nothing,
   neither from Redis nor from Postgres.
 
+**How long a promise lasts (since 2026-12-02).** A notification promises the clock it names,
+unless the server has read that clock already: a notification and a pull travel on two
+connections, so a pull can read an entry before its notification arrives. The pull that reaches
+a promise ends it, unless that pull ended on content:
+- **Content keeps its promise.** An update, a prune or a tombstone is in the stream until the
+  persisted document holds it, and a subscriber then starts at or past it. So no subscriber
+  starts below content that the server read, unless the content was lost. One that does lowers
+  the known clock, and its pull ends below the promise twice: a failover lost the content after
+  this server read it. The server closes the document's sockets, and the clients that hold the
+  content send it again.
+- **An auth check does not.** It is trimmed without a trace: the persisted document stays at its
+  last content clock, which is below the auth check. A subscriber that joins after the trim
+  starts below a clock that the server read, and nothing is missing.
+- **Before,** a promise never ended. A subscriber that joined a document after its auth check
+  was trimmed closed every socket of the document on that server.
+
+**Why the pull is repeated (since 2026-12-02).** A notification and the read that follows it
+travel on two connections. While a failover is under way, the two can be on different nodes for
+a moment, and the node that is read may not have the entry yet. The repeat is immediate, so
+there is no timer. It only covers a race that is over within one read. Entries that a failover
+lost never arrive, and the close follows one read later than before.
+
 **How the silence is measured.** A silence is the time in which notifications may have been lost.
 It starts when the server sent the last ping that was answered (§6.2). For a document it ends
 when a pull that follows the new subscription returns. If the connection is replaced again
-before that, the earlier start stays. So the limit is checked when a pull returns:
+before that, the earlier start stays. A document's first subscriber starts without a silence:
+it read the document just now, and the silence concerned the subscribers that left. So the limit
+is checked when a pull returns:
 - **The new connection is up within the limit:** every document is marked dirty and pulled, as
   after a first subscription. A pull that returns within the limit has missed nothing. A pull
   that returns later closes its document's sockets.
@@ -656,9 +815,20 @@ After a Redis outage of that length, every server does it at the same time (§9)
 
 ### 6.2 Pub/sub liveness
 
-There is one interval, I suggest 5 s, on the pub/sub connection of `DocSubscriptions`:
+There is one interval, 5 s, on the pub/sub connection of `DocSubscriptions`:
 - **Previous ping unanswered:** drop the connection and open a new one.
 - **Otherwise:** note when the answered ping was sent, and ping again.
+
+**A server needs a `minMessageLifetime` of at least 20 s,** four intervals. A silence starts at
+the last answered ping, and on a cluster it ends with an answered round (§6.3), so it lasts up to
+two intervals when nothing was lost. With a shorter lifetime, every reconnect and every first
+subscription to a shard counts as a silence that lasted too long, and the server closes its
+sockets. With a lifetime of 3 s, as in the test suite, that happened 20 times in one run of the
+suite on a cluster, two of them with a document open. The documentation states the minimum.
+Nothing checks it: a worker has no subscriptions and can run with less.
+
+The first implementation pinged every `min(5 s, minMessageLifetime / 4)` instead. That is gone:
+the interval is 5 s always. Only the test suite pings faster (§12).
 
 Whenever the connection is replaced, by this rule or by node-redis after an error, the channels
 are subscribed again, and every document is marked dirty or closed (§6.1). node-redis subscribes
@@ -674,7 +844,37 @@ answer comes after a notification that was published before it. And after its co
 node-redis subscribes again by itself, while a notification published in between is lost.
 
 All of this describes one connection to one node, which `DocSubscriptions` opens itself. On a
-cluster the connections are the cluster client's, and §6.3 has the rule.
+cluster the connections are the cluster client's, and §6.3 has the rule. With sentinels they are
+the sentinel client's (§6.4).
+
+**Why the subscriptions have a connection of their own.** With RESP3 a subscribed connection can
+run commands, so one connection could carry both. That was tried on the dev Valkey on
+2026-12-02 and not adopted. Redis counts a connection that holds a subscription as a pub/sub
+client and applies `client-output-buffer-limit pubsub` to every reply on it. By default that is
+32 MB at once, or 8 MB that wait for 60 s. A plain connection has no limit.
+
+| Connection | Reply | Result |
+|---|---|---|
+| RESP3, not subscribed | 40 MB | arrived |
+| RESP3, subscribed | `PING`, 10 MB | arrived |
+| RESP3, subscribed | 40 MB | Redis closed the connection |
+
+A pull can be larger than 32 MB: one returned 36.7 MB in the benchmark suite (§8.8), and one
+update can be as large as `maxDocSize`. On a connection of its own, a subscription sees only
+notifications. Also, node-redis's cluster client and sentinel client open their own subscription
+connections whatever the protocol, so only a single node could have shared.
+
+**RESP3 is required (since 2026-12-02).** yhub asks for RESP3 on every connection, and
+`redis.clientOptions.RESP` does not change that. No feature of yhub needs RESP3. It is the
+protocol this release has run on: node-redis 6 asks for it by default, so the test suite in
+its three modes, the cluster runs, the failover runs and the benchmarks used it. RESP2 ran
+once, the suite on a single node (§12). A Redis, or a proxy in front of it, that does not speak
+RESP3 answers the handshake's `HELLO 3` with an error. node-redis hands that error to the
+reconnect strategy, where yhub logs it and exits. Without the check the process would try 1,000
+more times. The requirement was meant to allow the single connection above. That reason is
+gone, and the two others remain: one protocol to keep tested, and a clear end at start. It
+excludes no supported server, since every Redis and Valkey that has sharded pub/sub speaks
+RESP3.
 
 ### 6.3 On a cluster
 
@@ -733,11 +933,109 @@ primary that stops answering, and it reports no move of a subscription. It also 
 documentation. Once node-redis has both fixes, we evaluate whether this section can go: the
 ping on its connections, and the rule that treats the server as a whole.
 
+### 6.4 With sentinels
+
+With `redis.mode: 'sentinel'` there is one primary, and sentinels promote a replica when it
+fails. yhub uses node-redis's sentinel client (6.4.0). `redis.url` names one sentinel, and the
+client learns the master and the other sentinels from it. Every command goes to the master, and
+the client follows a failover by itself (§8.9). Replicas are not read: yhub reads clocks that it
+just wrote.
+
+**Reading from replicas is not fully supported, and stays so (decided 2026-12-02).** node-redis
+reads from replicas when `replicaPoolSize` is above 0 (its default is 0), and
+`redis.sentinelOptions` passes that option on. yhub does not overrule it. It logs a warning at
+start (`createRedis`). The two known issues below are not solved.
+- **What moves to the replicas:** the commands that node-redis's table marks as reads, such as
+  the `XREAD` of a pull. A script stays on the master, and so does a transaction that holds a
+  write, a script or `TIME`.
+- **Known issue 1: a replica that is behind an announced clock closes sockets.** The pull ends
+  below the clock that the notification promised. It is repeated once, at once, which gives the
+  replica about one round trip. If the repeat ends below the promise too, the document's
+  sockets are closed with 1013 (§6.1). yhub cannot tell a replica that is behind from a
+  failover that lost the entry. §8.9 has how often a replica was behind.
+- **Known issue 2: a pull without a promise misses an entry in silence.** Two pulls follow no
+  notification: the one after a subscription, for what was written before it, and the one
+  after a sign of trouble (§6.2). If the replica is behind at such a pull, the pull returns too
+  little, and there is no promise to compare it with. The server's clients miss the entry
+  until the document's next notification. On the master this cannot happen.
+- **Both were replayed** against `DocSubscriptions` with a pull that reads a replica which is
+  behind (2026-12-02, the probe is not in the tree). yhub itself did not run with replica
+  reads.
+- **What a solution needs.** Only the master can say whether an entry is late or gone. So the
+  repeat of a short pull would have to read the master, and so would every pull without a
+  promise. Waiting before the repeat needs a timer and a guess at its length, and does not
+  help with issue 2. None of this is designed.
+- **The worker loses nothing by it.** It trims a stream up to the last entry that it read, so
+  an entry that the replica did not have yet stays, and the stream keeps its task. I take that
+  from the code. Nothing ran with replica reads.
+- **A cluster has no such option in yhub:** `useReplicas` is an option of the cluster client,
+  and `redis.clientOptions` are the options of its node connections.
+
+**The url** means the same in every mode: its host and port are where yhub asks first, and its
+user, password and database are those of the Redis nodes. With sentinels the host is a sentinel,
+and the sentinels' own credentials go into `redis.sentinelOptions`, which is passed to
+`createSentinel`. `rediss:` turns on TLS for the sentinels and the nodes alike.
+
+**The subscriptions are the sentinel client's,** as they are the cluster client's on a cluster.
+The transport is the one of §6.3, with other signs and another ping:
+
+| | Cluster | Sentinels |
+|---|---|---|
+| Subscribes through | the cluster client | the sentinel client |
+| A round pings | every shard's pub/sub connection | the master, through the sentinel client |
+| Signs of trouble | `node-reconnecting`, `node-ready`, an unanswered round | `reconnecting`, `ready`, `client-error`, an unanswered round |
+| The silence ends with | the first answered round sent after the last sign | the same |
+
+- **`reconnecting`** says that the master changed, and **`ready`** that the connections to the
+  new one are up. The client subscribes again before it reports `ready`. I take that order from
+  the code of 6.4.0, and §8.9 shows the events.
+- **`client-error`** reports an error on a connection to the master or to a sentinel. A master
+  connection that breaks is the sign that the pub/sub connection may have broken with it.
+- **The silence starts at the last answered round,** as on a cluster. For a master that died
+  that is before its death, which errs toward closing: a failover that takes longer than
+  `minMessageLifetime` closes every socket with 1013, as a long outage does on a single node.
+- **No new timer in the transport.** The round uses the ping interval of §6.2.
+
+**The sentinel connections are pinged (since 2026-12-02).** node-redis hears of a new master
+from one sentinel. If that sentinel stops answering together with the master, the client stays
+on the old master until one of the two answers again (§8.9, run 4). So yhub sets two options of
+node-redis on its connections to the sentinels: `pingInterval` at 1 s and `socketTimeout` at
+3 s. A sentinel that answers nothing is dropped after about 4 s, and the client asks another
+one.
+- **Both are defaults** in `sentinelClientOptions`, and `redis.sentinelOptions` overrides them.
+- **They belong together.** Without the ping, the timeout closes a connection that is only idle.
+- **They are two timers,** both node-redis's, and only in this mode (§7).
+- **A dropped sentinel connection is a sign of trouble** (`client-error`), so the server pulls
+  every document. A process whose event loop stands still for more than 3 s should drop the
+  connection too. I have not measured that.
+
+**What it does not see.** The sentinel client keeps its pub/sub connection to itself, so the
+ping travels on the command connection instead. That leaves three things:
+- **The pub/sub connection alone breaks,** and node-redis opens it again. Notifications that
+  were published meanwhile are lost without a report. The update reaches the server's clients
+  with the document's next notification. If a worker trims the entries before that, those
+  clients miss them until they sync again, and §6.1 does not see it. §8.9 has the numbers.
+- **An answered round does not prove that the subscriptions are in place again.** After a
+  failover `ready` proves it. After a reconnect to the same master nothing does.
+- **A command connection that is backed up counts as trouble.** A ping waits behind the
+  commands that were sent before it. If it waits longer than one interval, the round counts as
+  unanswered, and the server pulls every document, which adds to the load. On a cluster the
+  ping travels on the pub/sub connections, which carry nothing else. This follows from where
+  the ping travels. I have not measured how much load it takes.
+
+**This is a stopgap too,** for what node-redis's sentinel client does not report (§11.3, item
+4). It goes when §6.3 goes.
+
+**The cleanup** (§5.6) keeps one cursor, as on a single node. After a failover it continues on
+the new master. `SCAN` promises nothing across nodes, so a pass that spans a failover may miss a
+queue, and the next pass finds it.
+
 ## 7. Time
 
 | | |
 |---|---|
 | New timer | The ping interval (§6.2) |
+| New timers with sentinels | node-redis's ping (1 s) and socket timeout (3 s) on the sentinel connections (§6.4) |
 | New comparisons against existing settings | Pub/sub silence against `minMessageLifetime`; due orgs against `taskDebounce` |
 | Awareness | `outdatedTimeout` only, inside Redis: the read window, the cleanup on write and the key TTL |
 | Removed | The `BLOCK 200` loop and the 50 ms idle wait |
@@ -1104,11 +1402,304 @@ with its own dev environment, first on 5.12.1 and then with `redis` raised to 6.
   that waits to be sent, because its connection is down, fails after 5 s instead of waiting.
 - **A client that connects while a primary is down** never becomes ready on 6.4.0 (§11.3).
 
+**yhub on a cluster (2026-11-25).** The implementation, on local Valkey 9.1.2 clusters, all nodes
+on one host, node-redis 6.4.0. Single runs.
+
+- **The test suite** passed against three primaries without replicas (`npm run test:cluster`):
+  225 tests, 3 of them skipped because they test what only a single node has (the single-node
+  pub/sub transport, and the migration, whose old keys have no hash tags). Its documents live in
+  one org. Three more tests spread 12 orgs over all three primaries: writes cross from one server
+  to another on every shard, presence included, a worker finds every org through the global
+  index, compacts and unlists it, and a cleanup turn lists a hand-made queue on every primary.
+- **A cluster that changes.** Two servers and a worker in one process, three primaries with a
+  replica each, a node timeout of 2 s, `cluster-require-full-coverage no`, `minMessageLifetime`
+  10 s and `taskDebounce` 2 s. Nine orgs, each with a client that writes ten times a second on
+  one server and a client that reads on the other:
+
+  | Event | What the clients saw |
+  |---|---|
+  | Steady state | Every write delivered, at most 17 ms after it was made |
+  | `CLUSTER FAILOVER`, nothing dies | Nothing: no socket closed, at most 12 ms |
+  | `CLUSTER MIGRATESLOTS` of one org's slot | Nothing: no socket closed, at most 10 ms |
+  | A primary is killed | The writers of its two orgs were closed with 1011, 10 closes in all, until the replica took over. Every write was delivered once they were back |
+  | A primary is stopped for 20 s, its connections stay open | No socket closed. The writes to its five orgs waited, 990 in all, although the cluster failed over within seconds (§11.3) |
+  | The stopped primary answers again | Every socket of both servers was closed with 1013, 18 in all: the silence had lasted longer than `minMessageLifetime` (§6.3). The clients synced again, and the writes that had waited arrived, up to 20.2 s late |
+
+  After the writers stopped, every reader held the last write of its org, every stream was
+  compacted and trimmed, and all nine documents were persisted with their last write.
+- **What node-redis 6.4.0 does,** checked on the dev Valkey: a sharded subscription that is
+  subscribed, unsubscribed and subscribed again before the first answer arrives ends up
+  subscribed. `destroy()` followed by `connect()` on one client subscribes its channels again and
+  then emits `ready`, so the single-node transport replaces its connection that way. `XCLAIM` on
+  a queue that was deleted answers `NOGROUP`.
+
+### 8.8 The benchmark suite, before and after
+
+The suite in `benchmarks/` ran on 2026-12-01 against 0.11.0 (`7dc6002`, node-redis 5.12.1) and
+against the working tree, on one machine: 24 threads, 25 GB of memory, no swap, Node 26.8.1, and
+the dev Valkey 9.1.2, Postgres and S3 over loopback. The two ran in turn on the same databases.
+Valkey's `INFO` was read once a second, which gives the Redis CPU of each row.
+
+- **Settings, the same for both:** a `minMessageLifetime` of 20 s instead of the suite's 3 s
+  (§6.2). For the memory of this machine, a join storm of 100 and a ramp of 200 clients instead
+  of 150 and 300, and Y3.5 with up to 100 agents instead of 200.
+- **Runs:** Y1 to Y6 once. Y2.1 to Y2.3, Y3.1, Y3.3 to Y3.5 and Y4.1 to Y4.3 a second time, and
+  Y6.2 to Y6.4 three times. Values with a slash between them are those runs. No benchmark and
+  no compaction task failed.
+- **A probe outside the suite** (not in the tree): D clients open D documents on one server,
+  stay idle for 20 s, and then send 53 updates per second spread over the documents. One run
+  per side.
+
+**The same, within the noise of these runs:** the primitives (Y1), the sync of a sized document
+(Y2.4 to Y2.6), single edits (Y3.1, Y3.2), the fan-out of updates to up to 1,500 observers on
+one to three servers (Y4.1, Y4.4), and the growth and compaction of a document (Y5, Y6.6).
+
+**Cheaper: many open documents.** This is what §8.1 predicted, now in the server. The probe:
+
+| Open documents on the server | 100 | 1,000 | 5,000 |
+|---|---|---|---|
+| Redis CPU at 53 writes per second, 0.11.0 | 25 ms/s | 70 ms/s | 168 ms/s |
+| Now | 13 ms/s | 18 ms/s | 18 ms/s |
+| Server CPU at 53 writes per second, 0.11.0 | 45 ms/s | 66 ms/s | 99 ms/s |
+| Now | 45 ms/s | 50 ms/s | 49 ms/s |
+| Sent to Redis per write, 0.11.0 | 6.7 KB | 58 KB | 267 KB |
+| Now | 0.5 KB | 0.5 KB | 0.5 KB |
+| Redis CPU while the documents are idle, 0.11.0 | 4.6 ms/s | 7.1 ms/s | 19.7 ms/s |
+| Now | 3.0 ms/s | 3.1 ms/s | 3.1 ms/s |
+| An edit until another client has it (p50), 0.11.0 | 1.5 ms | 1.6 ms | 2.8 ms |
+| Now | 1.7 ms | 2.0 ms | 1.8 ms |
+
+Valkey with nothing connected used 3 ms/s. Memory in Redis did not change: about 260 bytes per
+open document at 5,000, and about 6 KB per written one.
+
+**Cheaper, in the suite:**
+
+| | 0.11.0 | Now |
+|---|---|---|
+| Y3.3, 200 writers on 200 documents: server CPU | 496 / 565 ms | 381 / 382 ms |
+| The same: worker CPU | 1,372 / 1,447 ms | 1,006 / 1,043 ms |
+| The same: Redis CPU | 366 / 391 ms | 227 / 283 ms |
+| Y3.4, 200 writers on one document: server CPU | 230 / 308 ms | 187 / 169 ms |
+| Y4.3, presence of 1,500 clients at 1 Hz: server CPU | 847 / 820 ms | 572 / 657 ms |
+| The same: frames sent | 46,501 / 54,001 | 24,000 / 25,500 |
+| Y4.2, 1,500 observers with presence and edits: server CPU | 7,169 / 7,200 ms | 4,859 / 6,281 ms |
+| Memory in Redis at the peak of Y4 | 27.6 / 27.7 MB | 3.2 / 3.3 MB |
+| 1,000 small compactions until the last is done (probe, two sizes) | 205 s, 209 s | 46 s, 41 s |
+
+The last row includes the 30 s of `taskDebounce`. The old loop waited one poll interval whenever
+its slots were full. The new one waits for a free slot (§5.4).
+
+**More expensive:**
+
+| | 0.11.0 | Now |
+|---|---|---|
+| Redis CPU per presence update (Y4.2 and Y4.3 at 1,500) | About 10 µs | About 22 µs |
+| Y4.2 at 1,500: Redis CPU | 769 / 752 ms | 1,607 / 1,673 ms |
+| The same: event-loop delay of the server, p99 | 90 / 82 ms | 132 / 176 ms |
+| Redis commands to open a document (probe) | 1 | 10 |
+| Redis CPU to open a document (probe, 5,000 documents) | 6 µs | 21 µs |
+| Y2.1, 1,500 clients open 1,500 documents: server CPU | 237 / 210 ms | 331 / 295 ms |
+| The same: time | 328 / 316 ms | 372 / 327 ms |
+| An edit until an observer has it (p50), 1 observer (Y4.1) | 2.4 / 2.3 ms | 2.7 / 2.8 ms |
+| The same, 500 observers | 5.0 / 4.9 ms | 5.2 / 5.3 ms |
+
+- **Presence** moved work from the server into Redis. The write script of §4.2 issues eight
+  commands where the stream took an `XADD` and an `EXISTS`. For 1,500 clients at 1 Hz that is
+  about 3 % of a core on the node that holds the org.
+- **Opening a document** is the `SSUBSCRIBE`, the stream and the awareness that the join reads,
+  and both once more when the subscription is acknowledged (§6). In these runs a further joiner
+  of an open document read both twice as well, in its join and in the pull that it started:
+  four calls where 0.11.0 made one. Since 2026-12-02 it starts that pull only below a known
+  clock (§6), which leaves the two reads of its join.
+- **The round trip** of notification and pull shows as 0.2 to 0.5 ms at the median, up to 500
+  observers. At 1,500 observers it does not show, and in the probe at 5,000 open documents an
+  edit arrives sooner than before.
+- **Server memory per open document** did not differ in Y2.1 (11 to 40 KB with its connection,
+  in three runs per side). In the probe the server held 308 MB instead of 261 MB with 5,000
+  documents open, in one run.
+
+**Many large flushes into one document at once arrive as one batch (Y3.5).** This is what the
+design does with a burst (§6), and these are its costs. 100 agents each flush 413 KB into a
+document that all of them have open:
+
+| | 0.11.0 | Now | Tried and not adopted: the pull on a connection of its own |
+|---|---|---|---|
+| Time | 5.9 / 5.5 s | 7.5 / 7.4 s | 5.6 / 6.1 s |
+| Server CPU | 3.4 / 3.0 s | 4.5 / 4.6 s | 3.0 / 3.6 s |
+| A small edit by another client until its observer has it, p95 | 1.5 / 1.5 s | 4.2 / 4.1 s | 1.4 / 2.6 s |
+| Longest stall of the event loop | 1.1 / 0.5 s | 1.6 / 1.8 s | 0.6 / 1.2 s |
+| Batches that the flushes were delivered in | 11, the largest 9.7 MB | 2, the largest 36.7 MB | 19, the largest 14.1 MB |
+
+- **The batches** are from one more run per column, with a log line for each batch. In the
+  third column that run is also the first value of each cell, and the second pass is the
+  second.
+- **At 50 agents** the same shows smaller: the p95 went from 0.8 / 0.5 s to 1.0 / 1.1 s.
+- **At 200 agents,** in one run each with a lifetime of 3 s, 0.11.0 finished in 12.6 s and took
+  about 8 GB at the peak, server and load generator together. The working tree took all the
+  memory that was free, about 17 GB, and the run was stopped.
+- **The cause** is the shared connection: the pull waits behind the flushes and then reads nearly
+  all of them, in 2 batches of 9 and 92 messages. The read of 0.11.0 blocked on a connection of
+  its own.
+- **The third column confirms it.** It is a second client that only the stream pull uses, not
+  in the tree. Time, CPU and the delay of other edits came back to those of 0.11.0 in one run
+  and halfway in the other.
+- **Decided (2026-12-01): the pulls stay on the command connection.** That one read returns all
+  writes of a short interval is the design (§6).
+- **What stays** is the cost that §9 lists: a batch has no upper bound. The batch of 36.7 MB is
+  merged in one call on the main thread. It stalls the event loop for 1.6 to 1.8 s and hands
+  the 102 subscribers 3.7 GB at once. 0.11.0 merged up to 9.7 MB in one call too.
+- **The suite caps Y3.5 at 100 agents since** (`scale.flushStormMax`): every agent is also a
+  subscriber, so the bytes that go out grow with the square of the agents.
+
+**More server CPU when 500 users join shared documents (Y6.2 to Y6.4), in these runs.** The
+cause is found and removed since (2026-12-02, below). They join 1, 5 or 50 documents of 4 MB at
+once and then flush three times:
+
+| Server CPU | 0.11.0 | Now |
+|---|---|---|
+| Y6.2, one document | 32.8 / 32.1 / 32.9 s | 36.5 / 34.2 / 33.6 s |
+| Y6.2 with presence | 34.1 / 31.5 / 32.2 s | 37.1 / 35.0 / 32.8 s |
+| Y6.3, 50 documents | 32.7 / 34.8 / 32.6 s | 36.2 / 34.7 / 35.6 s |
+| Y6.4, 5 documents | 32.8 / 33.3 / 32.9 s | 37.7 / 34.9 / 35.9 s |
+
+- **Order:** the working tree ran second in the first two passes and first in the third.
+- **Nothing else differs:** sync times, propagation and memory are the same. Redis CPU is 13 to
+  37 % higher (Y6.4: 431 / 472 / 411 ms before, 569 / 578 / 540 ms now).
+- **It is the join.** The scenario of Y6.4 with the CPU read after every phase, two runs per
+  side: the join took 31.7 / 31.3 s before and 33.8 / 34.6 s now, and everything after it took
+  0.9 s on both sides.
+- **The cause was the pull that every joiner started.** A further subscriber marked its document
+  dirty, so each join was followed by an `XREAD` and an awareness read that returned nothing,
+  and by a pass over the document's subscribers. The join of Y6.4 by itself, with the server's
+  CPU read per thread from `/proc`, the trees in turn:
+
+  | Server CPU of the join | 0.11.0 | Now | Now, on node-redis 5.12.1 | Now, without that pull |
+  |---|---|---|---|---|
+  | All threads | 32.0 s | 33.7 s | 33.8 s | 31.5 s |
+  | Main thread | 4.7 s | 5.1 s | 5.0 s | 4.5 s |
+  | V8's helper threads | 8.1 s | 9.3 s | 9.2 s | 7.8 s |
+  | The four compute threads | 19.0 s | 19.2 s | 19.5 s | 19.0 s |
+  | Runs | 11 | 11 | 5 | 4 |
+
+  - **Where it goes:** the compute threads do the same work. The main thread has 0.35 s more,
+    and V8's helper threads 1.2 s. Those are the garbage collector's: a join storm of 4 MB
+    documents forces a full collection of the main heap about every 45 ms, and with the pulls
+    there are more of them (151 and 154 in two traced runs of 0.11.0, 163 and 163 now) over a
+    slightly larger heap (30 MB against 32 MB live).
+  - **It is yhub's code, not the library:** the working tree shows the same on node-redis
+    5.12.1.
+  - **Without that pull** the join costs what it cost in 0.11.0. The fourth column is a patch
+    of 2026-12-01: a joiner whose cursors are not below the known clocks does not mark the
+    document dirty.
+  - **Decided (2026-12-02): that is the rule now** (§6). The tree differs from the patch in one
+    detail: a joiner that lowers one of the two clocks pulls only that one. In a join storm
+    no joiner lowers either. The benchmark suite has not run on the tree since, so the fourth
+    column is the only measurement of the rule.
+  - **Y2.4 and Y6.1 do not show it.** Y2.4 has 100 joins, which makes 0.4 s. Y6.1 ran once per
+    side (35.6 s before, 34.3 s now).
+
+### 8.9 With sentinels
+
+**Setup (2026-12-02, one run each unless noted).** Valkey 9.1.2: one primary, one replica and three sentinels
+in one container, with `down-after-milliseconds` at 2 s unless noted and the append-only file on.
+Two yhub servers and a worker from the working tree (node-redis 6.4.0, Node 26.8.1), with the
+default `minMessageLifetime` of 60 s and the ping interval of 5 s. Client A on the first server
+writes one key every 100 ms. Client B on the second server notes when each arrives. The probe is
+not in the tree.
+
+| # | What fails | The master | Client B heard nothing for | Sockets closed | Keys B lacked at the end |
+|---|---|---|---|---|---|
+| 1 | Nothing: `SENTINEL FAILOVER` | moved | 2.1 s | none | 0 |
+| 2 | The primary is killed | moved | 4.7 s | none | 0 |
+| 2 | The same, `down-after-milliseconds` 10 s | moved | 12.9 s | none | 0 |
+| 3 | The primary is stopped: its connections stay open | moved | 5.2 s | none | 0 |
+| 3 | The same, `down-after-milliseconds` 10 s | moved | 13.3 s | none | 0 |
+| 4 | The primary and the sentinel that yhub listens to are stopped, for 93 s | moved, and yhub did not follow | 95 s | both, with 1013 | 0 |
+| 4 | The same for 43 s, with the sentinel ping of §6.4 (two runs) | moved | 11.7 s and 12.6 s | none | 0 |
+| 5 | The primary restarts within 0.3 s | stayed | 2.0 s | none | 0 |
+| 6 | Only the pub/sub connections are cut | stayed | 0.1 s | none | 0 |
+
+"Lacked at the end" was counted 10 s after the last write, and again after both clients had
+connected anew. It was 0 both times in every run.
+
+What the runs show:
+
+- **Writes wait, they do not fail** (1, 2, 3, 5). While there is no master, node-redis holds a
+  command back and sends it once a master is ready. No websocket was closed, and the pause was
+  the sentinels' detection time plus about 3 s.
+- **node-redis follows the sentinels within milliseconds.** In every run that moved the master
+  it reported `reconnecting`, `topology-change` and `ready` within about 50 ms of each other. yhub
+  marked every document dirty at the first sign and ended the silence with the next answered
+  round, at most 5 s later. The silence it then measured was 5 s to 15 s, far below the 60 s
+  lifetime.
+- **A stopped primary is left** (3), unlike on a cluster (§8.7). The sentinels promote the
+  replica, and node-redis drops the connections to the old master when it hears of it.
+- **A master connection that breaks is seen** (2, 5). node-redis reported `client-error` 0.6 s
+  and 1.0 s after the injection, which is the sign that §6.4 adds for a reconnect to the same
+  master. In run 5 there was no failover, and that event was the only sign.
+- **A stopped sentinel can hide the failover** (4). The other two sentinels promoted the replica
+  within seconds. The three yhub processes heard nothing: node-redis listens to one sentinel,
+  and that one was stopped too. They stayed on the old primary for the whole 93 s and followed
+  1.5 s after both processes ran again. yhub had started a silence at the first unanswered
+  round, measured 95 s and closed both sockets with 1013, as §6.1 asks. The clients connected
+  again and held every key.
+  - **node-redis's periodic scan did not help:** with `scanInterval` at 5 s the run went the
+    same way. I did not look into why.
+  - **A ping with a socket timeout on the sentinel connection did help:** with
+    `sentinelClientOptions: { pingInterval: 1000, socket: { socketTimeout: 3000 } }` node-redis
+    reported the sentinel as failed after 4.5 s, asked another one, and the processes were on
+    the new master after 5.6 s to 11.6 s. Client B heard nothing for 11.7 s, and no socket was
+    closed.
+  - **yhub sets both by default since** (§6.4). A second run, with those defaults, went the
+    same way: the sentinel was reported as failed after 4.4 s, the processes were on the new
+    master after 6.5 s to 12.5 s, client B heard nothing for 12.6 s, and no socket was closed.
+    In both runs two of the three processes asked the stopped sentinel again on the way and
+    waited 3 s for it each time. That is the difference between 6 s and 12 s.
+  - **Not run:** a sentinel whose host is gone, so that a new connection to it gets no answer
+    at all. Stopping a process keeps its port open.
+- **A cut pub/sub connection is not seen** (6). node-redis reported one `error` event without a
+  kind per server, and yhub no sign. With a write every 100 ms the next notification brought
+  what was missed.
+  - **How often a write is missed:** in a second probe the pub/sub connections were cut 200
+    times, each time with one write of client A within 4 ms. In 41 of the 200 rounds client B did
+    not have that write 400 ms later. After one more write to the document it had it in all 41.
+    yhub reported nothing in any round.
+- **No storm of lookups.** The proposal's worry was that node-redis asks a sentinel again and
+  again while commands wait. The three sentinels together accepted 44 connections in the 45 s
+  of the longest run with a dead master, the probe's own included, and the process that held
+  all three hubs and both clients used 1.8 s of CPU in that time.
+
+**How far the replica is behind (2026-12-02, one run, the same container).** A second probe
+without yhub: one script adds an entry to a stream and publishes its id, as `addMessage` does. A
+subscriber on the master reads that entry from the replica as soon as the notification arrives.
+
+| Entries | Beside it | Rounds | The replica did not have the entry |
+|---|---|---|---|
+| 100 B | nothing | 5,000 | 0 |
+| 1 MB | nothing | 300 | 0 |
+| 100 B | 8 writers of 256 KB values | 3,000 | 2, both there within 0.7 ms |
+
+- **The replica's acknowledgement** (`WAIT 1`) added 0.1 ms to the median round trip of a 100 B
+  write and 0.2 ms to that of a 1 MB write. The slowest of 300 such 1 MB writes took 42 ms.
+- **Primary and replica share one host here,** so no network lies between them. With one, the
+  replica is behind by at least the network's delay. Redis promises no upper limit.
+- **yhub itself did not run with replica reads** (§6.4).
+
+**The test suite** ran against a primary, a replica and three sentinels (`npm run
+test:sentinel`, §12).
+
 ## 9. Costs and limits
 
 - **More structure.** Each document has three structures instead of one, each org has a queue, and
   there are two new global keys. Pub/sub and more Lua come on top.
 - **More commands at small scale** (§8.1).
+- **More work in Redis for presence and for a join** (§8.8): about twice the Redis CPU per
+  presence update, ten commands instead of one when a document is opened, and two instead of
+  one for a further joiner of an open document.
+- **A burst is one batch** (§6, §8.8). What is written into a document within a short interval is
+  merged in one call on the server's main thread and sent as one frame to each subscriber. A
+  burst of B bytes into a document with N subscribers on a server puts up to N × B into its send
+  buffers at once. `maxBackpressure` bounds that per socket, and nothing bounds the batch.
 - **An org step is three calls in sequence:** the pick, the visit and the write. Today one call
   claims tasks of every document. A worker fills its slots one org at a time. A visit scans
   the org's pending list once, so its cost grows with the org's in-flight tasks (§8.4). A drained
@@ -1151,8 +1742,10 @@ with its own dev environment, first on 5.12.1 and then with `redis` raised to 6.
     Compaction is idempotent, so that is harmless.
   - Also on an org's node, lost stream entries leave a promise that no pull reaches. The server
     closes the document's sockets (§6.1), and the clients that hold the updates send them again
-    when they sync. Entries that every server had pulled before the failover leave no promise.
-    They come back when one of the clients that hold them syncs again.
+    when they sync. Content that a server had pulled before the failover keeps its promise, but
+    a pull from the known clock does not test it. The server notices the loss once a subscriber
+    joins below that content (§6.1). Until then the content comes back when one of the clients
+    that hold it syncs again.
   - A new primary keeps the times that the old one stamped. If its clock differs, those times are
     off by the difference until they are written again. On the `{orgs}` node an org is then due
     early or late, and on an org's node a task's idle time is too long or too short.
@@ -1161,10 +1754,62 @@ with its own dev environment, first on 5.12.1 and then with `redis` raised to 6.
     of 2 s, and 26.8 s at the default of 15 s.
   - While a shard has no primary, the other shards refuse commands too, unless the cluster runs
     with `cluster-require-full-coverage no`.
+  - A process that is connected keeps trying to reach a node that stays unreachable (since
+    2026-12-02). Before, yhub's reconnect strategy ended the process after 1,000 attempts, as
+    it does on a single node. That is about 43 minutes of refused connections, and it also
+    stopped the process for the shards that worked. node-redis gives the strategy to the client
+    of every node, and a node that is down and still listed keeps its client. With the limit
+    lowered to 40 attempts, yhub's client lost a shard's primary and replica, went on writing
+    to the other two shards, and wrote to that shard again when its primary was back (one run).
+    The code before it exited after 8 s.
+  - A process that is not connected yet still exits after 1,000 attempts: it works on no shard
+    (§11.3, the client that connects while a primary is down).
   - A primary whose host or network fails closes no connection, and the client does not leave
     it (§11.3). Its shard is out of reach for the process until the node answers again or the
     operating system gives the connections up. By the kernel's defaults I expect that to take
     12 to 15 minutes on Linux. I have not measured it.
+- **Sentinel failover** (§8.9). What a cluster failover loses on one node, a sentinel failover
+  loses on the only one: listings, queue deletions and stream entries, each with the repair
+  named above. Beyond that:
+  - Writes wait while there is no master and go on once a replica is promoted. In the runs that
+    took the sentinels' `down-after-milliseconds` plus about 3 s, and no socket was closed.
+  - node-redis learns of a new master from one sentinel. If that sentinel stops answering
+    together with the master, the client leaves it because yhub pings the sentinel connections
+    (§6.4): the processes were on the new master 6 s to 13 s after the stop, and no socket was
+    closed. Without the ping they stayed on the old master until it answered again, and then
+    closed their sockets (§8.9, run 4). A sentinel whose host is gone, so that a new connection
+    to it gets no answer, was not run.
+  - A master that restarts without persistence comes back empty, and its replicas copy the
+    empty state before the sentinels notice. That is Redis's own warning for replication. yhub
+    does not see it: the streams are gone, and a pull of a document ends below a promised clock
+    only if a notification promised one, or once a subscriber joins below content that the
+    server read (§6.1).
+- **With sentinels a command can run twice.** node-redis's sentinel client sends a command again
+  when its connection dropped before the answer, or when the node answered `READONLY`, up to 16
+  times. I went through every write of `src/redis/` and `src/stream.js` for a second run:
+  - `addMessage` appends the message a second time. A Yjs update that is applied twice changes
+    nothing, the second entry adds no attribution (`getDoc` leaves out content it has merged),
+    and a prune, a tombstone and an auth check can repeat.
+  - The awareness write accepts a clock once, and a removal acts only on a state that is not
+    removed yet. A second run writes and publishes nothing.
+  - `trimMessages` acts only if its `XACK` acknowledged the task, so a second run does nothing.
+    The same holds for the compaction toggles, the score write, the unlisting, the listing, the
+    cleanup commit with its compare, the lease renewal, `XACK` with `XDEL`, and the cache.
+  - The flush stamps an org again only if its clock went up. `pickOrg` picks the next org, and
+    the first one stays due. A visit claims further tasks, and the ones of the lost answer are
+    claimed again after `taskDebounce`, as after a worker that died.
+  - `unquarantine` puts the messages back twice, which is the first bullet again.
+  - `quarantine` moves the stream with `RENAMENX` (since 2026-12-02). A second run finds the
+    quarantine key, leaves it, and adds a second placeholder to the live stream, which every
+    reader skips. With `RENAME` the second run moved the placeholder over the quarantined
+    stream: it was the one write that a second run broke (`testQuarantineSentTwice`).
+- **With sentinels a notification can be lost without a report** when the pub/sub connection
+  breaks alone (§6.4, §11.3). The document's next write brings it.
+- **Reading from replicas is a known issue** (§6.4). It is off unless
+  `sentinelOptions.replicaPoolSize` is set, and yhub then warns. A replica that is behind an
+  announced clock costs the document's clients a reconnect. One that is behind at a pull
+  without a notification makes them miss the entry until the document's next write. Supporting
+  replica reads needs a solution for both.
 - **Every org needs the `{orgs}` shard.** While it has no primary, no org is listed and no worker
   picks one, so no document is compacted, on any shard. With `cluster-require-full-coverage no`,
   documents on the other shards are still written and read meanwhile, and their streams grow
@@ -1189,11 +1834,12 @@ What goes away:
 ## 10. Steps
 
 Everything ships in one release, with one migration run during the stop-the-world window. The steps
-are the order of implementation.
+are the order of implementation. All of them are implemented (§12), except for the evaluation
+of §6.3, which waits for node-redis.
 
 1. **Keys.**
    - Add the `{<org>}` tags and the `room` → `doc` rename, and pass every key through `KEYS`.
-   - Add `$org`, the schema for an org name, on every way an org name comes in (§2).
+   - Add `$org`, the schema for an org name, to every schema that carries one (§2).
    - Add a `bin` migration that re-keys streams, quarantines and per-org disabled sets, deletes
      `awareness:v1` entries and drops the cache.
    - The global queue and the `XREAD` loop still work at this point, on a single node.
@@ -1226,8 +1872,9 @@ are the order of implementation.
      `CLUSTER MIGRATESLOTS`.
    - A three-node Valkey compose profile, with the test suite run against it. The Redis calls of
      the plan ran on a cluster (§8.7). yhub itself runs on one only at this step.
-6. **Optional: stamps in `updateOrgsScript`.** Each org gets its own stamp, so `limit` becomes
+6. **Stamps in `updateOrgsScript`** (§5.8). Each org gets its own stamp, so `limit` becomes
    exact. The `GET /updated/v1` cursor becomes `ms-seq`, and a plain ms is still read as `ms-0`.
+   The migration rewrites the stamps that exist.
 
 ## 11. Open questions and risks
 
@@ -1239,21 +1886,24 @@ No question is open. The answers of every round are in "Already decided in revie
 
 1. **Failover losses are recovered only where a server notices them** (§6.1, §9). A server that
    holds a promise that no pull reaches closes the document's sockets, and the clients send the
-   lost updates again. Updates that every server had pulled before the failover leave no promise.
-   They stay with the clients that hold them until one of those clients syncs again.
+   lost updates again. Updates that every server had pulled before the failover are noticed
+   only once a subscriber joins below them, on a server that read them (§6.1). Until then they
+   stay with the clients that hold them until one of those clients syncs again.
 2. **What the model check leaves out** (§8.3):
    - the compaction toggles and failover are not modeled,
    - `SCAN` is one look at the queue,
    - the scores are not modeled. §5.4 argues that every written score is safe, and §8.5 audits
      it,
    - the timing bounds of §5.7 are argued and simulated (§8.5), not checked.
-3. **Cluster: what ran and what did not** (§8.7). The plan's Redis calls ran on a local Valkey
-   9.1.2 cluster, and so did failovers and slot moves through node-redis. What did not run:
-   - yhub itself, which runs on a cluster only from step 5 on. Its suite ran on node-redis
-     6.4.0 on a single node,
-   - the rule of §6.3, which is not prototyped,
+3. **Cluster: what ran and what did not** (§8.7). yhub ran on local Valkey 9.1.2 clusters: its
+   test suite, and two servers and a worker across a failover, a slot move, a killed primary and
+   a stopped one. The rule of §6.3 closed every socket after the stopped primary, as planned.
+   What did not run:
+   - a classic reshard and a lost failover write with yhub itself (§8.7 has both with
+     prototypes),
    - Redis instead of Valkey, a managed service, and nodes on different hosts,
-   - clock skew between nodes, which is simulated only (§8.5).
+   - clock skew between nodes, which is simulated only (§8.5),
+   - more than one run of each event.
 4. **Slower bursts on small servers** (§8.1). Below about 1,000–2,000 open docs per server, a
    burst takes longer than today: 10.9 ms against 5.4 ms at 1,000 docs.
 5. **Client-visible awareness changes** (§4.2, §4.3). `userid` overwrites a client's own value,
@@ -1295,9 +1945,11 @@ No question is open. The answers of every round are in "Already decided in revie
 
 ### 11.3 Upstream: node-redis
 
-Three things that the plan needs from the cluster client and that 6.4.0, the newest release,
-does not do. §8.7 has the runs. The first two are not reported upstream yet, as far as a search
-of its issues shows.
+Three things that the plan needs from the cluster client and one that it needs from the
+sentinel client, and that 6.4.0, the newest release, does not do. §8.7 and §8.9 have the runs.
+The first two are not reported upstream yet, as far as a search of its issues shows (last on
+2026-12-01). For the fourth I have not searched. Drafts of the three reports are in
+`todo/redis-issue-1.md`, `todo/redis-issue-2.md` and `todo/redis-issue-3.md`.
 
 1. **A primary that stops answering is not left.** The client reads the slot map again after
    `MOVED` or `ASK`, and after a connection kept reconnecting. A node whose host or network
@@ -1311,6 +1963,15 @@ of its issues shows.
    - **What would fix it:** the client leaves a node that does not answer, for example when
      its `pingInterval` ping or a command with `rejectInFlight` runs into its timeout. A public
      call that reads the slot map again would let yhub do it.
+   - **Checked again on Redis 8.12.0** (2026-12-01, node-redis 6.4.0 alone, one run each). A
+     client that sent a `SET` every 100 ms had 300 of them waiting after a stop of 30 s, while
+     another client was served by the new primary 10 s after the stop. `pingInterval` with
+     `socketTimeout` changed nothing: the client's own writes count as activity on the socket. A
+     call of the private `_slots.rediscover()` brought the shard back at once. An idle client
+     with those two options did get the socket timeout, and every later command to the shard
+     then failed with "The client is closed", also after the node was back. That last part is
+     reported and open:
+     [#3674](https://github.com/redis/node-redis/issues/3674).
 2. **No event when a sharded subscription has moved.** The client subscribes again by itself
    after a slot moved, after a node became a replica, and after it read the slot map again. It
    emits nothing once the new subscription is in place, so an application cannot know when to
@@ -1325,18 +1986,46 @@ of its issues shows.
      opened a connection, so §6.3 covers it.
    - **What would fix it:** an event of the cluster client once the listeners are subscribed
      again, with their channels.
-3. **A client that connects while a primary is down never becomes ready.** This one is reported
-   and open: [redis/node-redis#3592](https://github.com/redis/node-redis/issues/3592).
+   - **Checked again on Redis 8.12.0** (2026-12-01, node-redis 6.4.0 alone, one run each). A
+     slot moved atomically (`CLUSTER MIGRATION IMPORT`) while a publisher talked to the new
+     owner directly. The new owner accepted 530 messages over 111 ms before the subscriber
+     heard the first one, and the cluster client emitted no event. When the move had to open a
+     pub/sub connection, `node-ready` came 1 ms before the first message, after 207 unheard
+     ones.
+3. **A client that connects while a primary is down never becomes ready.** This one is
+   reported: [redis/node-redis#3592](https://github.com/redis/node-redis/issues/3592). It was
+   closed as completed on 2026-11-25, two days after 6.4.0, so no release has the fix yet.
    `connect()` stays pending, also after the cluster has failed over, and every command fails
    with "The client is offline", for the shards that are up too. On 6.4.0 it was still pending
    20 s after the kill, long after the failover.
    - **Effect on the plan:** a server or worker that starts during a failover does not come
      up. yhub's reconnect strategy ends the process after 1,000 attempts, and its supervisor
-     has to start it again.
+     has to start it again. This is why the strategy has no end only for a cluster client that
+     is connected (§9).
+   - **Checked again on 2026-12-02** (node-redis 6.4.0, one run each). After the failover the
+     client still listed the dead primary and still called the reconnect strategy for it, 78
+     times in 30 s. When a shard had lost its primary and its replica and the primary came
+     back at its address, `connect()` resolved at once.
 
-**§6.3 exists because of the first two.** Once node-redis has both fixes, we evaluate whether
-§6.3 can go: a client that leaves a dead primary and reports a moved subscription may make the
-ping on its connections and the server-wide rule unnecessary.
+4. **The sentinel client's pub/sub connection cannot be watched.** It keeps one connection for
+   its subscriptions. When that connection breaks while the master stays the same, the client
+   opens it again and subscribes again, and reports only an `error` event without a kind. No
+   event follows once the subscriptions are in place, and the connection is private, so an
+   application can neither ping it nor listen to its `ready`. The type of `client-error`
+   declares a kind `PUBSUBPROXY` that nothing emits.
+   - **Effect on the plan:** §6.4 pings the master through the command connection instead and
+     does not see a pub/sub connection that breaks alone. A notification that is lost then is
+     not pulled, as in item 2.
+   - **How often:** with node-redis alone on Redis 8.12.0 (2026-12-02), `CLIENT KILL TYPE pubsub`
+     lost 1 or 2 of about 1,390 messages that were published one per millisecond, in each of
+     six runs. §8.9 has the same cut under yhub.
+   - **What would fix it:** a `client-error` of the kind `PUBSUBPROXY` and an event once every
+     listener is subscribed again, or a way to reach the connection.
+
+**§6.3 exists because of the first two, and §6.4 because of the fourth.** Once node-redis has
+the fixes, we evaluate whether both can go: a client that leaves a dead primary and reports a
+moved or restored subscription may make the ping on its connections and the server-wide rule
+unnecessary.
 
 More that is worth knowing:
 - **`TRYAGAIN` is not retried,** unlike `MOVED` and `ASK` (§8.7). The plan lives with it.
@@ -1347,3 +2036,137 @@ More that is worth knowing:
   same way upstream.
 - **An older open report asks for a refresh of the slot map on a schedule:**
   [#2806](https://github.com/redis/node-redis/issues/2806).
+
+## 12. Implementation
+
+All six steps of §10 are in the working tree, not released. The modules:
+
+| Module | Holds |
+|---|---|
+| `src/redis/keys.js` | The key layout of §2: every key and channel name, and the doc member |
+| `src/redis/clock.js` | Arithmetic on stream ids |
+| `src/redis/client.js` | The only module that knows `redis.mode`. It builds a `RedisInstance` for the mode: the client, its `primaries()` and the transport of its subscriptions. It asks for RESP3 and takes the url apart for a cluster and for sentinels |
+| `src/redis/global.js` | Every call on the `{orgs}` slot: the flush with its listing (§5.3) and its learn stamps (§5.8), the pick, the score write, the unlisting, the cleanup's cursor and commit |
+| `src/redis/org-tasks.js` | Every call on one org's queue: the visit, the renewal, the discard, the scan for queues, and the Lua that enqueues a task |
+| `src/redis/awareness.js` | The awareness scripts and their encoding (§4.2 to §4.4) |
+| `src/redis/pubsub.js` | The pub/sub transport for a single node (§6.2) |
+| `src/redis/pubsub-managed.js` | The transport for a client that owns its subscriptions: a cluster (§6.3) and sentinels (§6.4). The file that can go with those sections |
+| `src/redis/subscriptions.js` | `DocSubscriptions` (§6, §6.1). It issues no Redis call: the transport and the pull are handed to it |
+| `src/redis/migrate.js` | The migration, run by `bin/migrate-redis.js` |
+| `src/stream.js` | `yhub.stream`, and the document stream with its write and trim scripts |
+| `src/worker.js` | The worker loop: the org step, the cleanup batch, the lease renewal, `runTask` |
+
+Three rules keep it readable against this plan:
+- **One atomic call per function, grouped by slot.** `global.js` and `org-tasks.js` each hold
+  calls on one slot. Calls on two slots follow each other only in `worker.js`: the org step
+  (pick, visit, write or unlisting with its second look) and the cleanup batch. These are the
+  steps that the model check of §8.3 interleaves.
+- **No key name and no Lua outside `src/redis/` and `src/stream.js`.** Each module owns the Lua
+  for its keys, and no script builds a key: every key arrives through `KEYS`.
+- **A transport reports losses.** Both pub/sub transports tell `DocSubscriptions` the same two
+  things: a sign of trouble, and that the subscriptions are in place again, with the time since
+  which notifications may be unheard. `DocSubscriptions` does not know which transport it has.
+- **One class per mode.** `RedisInstance` holds what differs between a single node, a cluster
+  and sentinels: how the client is built, where the primaries are, which transport carries the
+  subscriptions, and how a replaced command connection is reported. `stream.redis` stays the
+  node-redis client, and `stream.instance` is the instance. Before, the mode showed in five
+  places, and a third mode would have made each a three-way branch.
+
+| | Single node | Cluster | Sentinels |
+|---|---|---|---|
+| Client | `createClient` | `createCluster` | `createSentinel` |
+| `primaries()` | the node | the masters | the node: the current master |
+| Subscriptions | a connection of its own, with a ping (§6.2) | the cluster client's (§6.3) | the sentinel client's (§6.4) |
+| The command path was replaced | its `ready` is a sign of trouble: pull all | a sign of trouble | a sign of trouble |
+
+What the code decides beyond the sections above:
+- **One run per document** instead of one drain loop (§6). A loop that waits for a batch of
+  pulls moves on when the slowest one returns, and a pull to a primary that stopped answering
+  does not fail, it waits (§11.3). A run is the only caller of the transport for its document.
+  So a join, a leave and the answers of Redis cannot overtake each other, a document is never
+  pulled twice at once, and a shard that does not answer holds up only its own documents. A run
+  that fails stops and is not repeated by itself.
+- **Cursors per subscriber.** A pull that started at a clock serves the subscribers at or above
+  it. A subscriber that joined below it meanwhile is served by the next pull.
+- **A silence ends only with a pull that started after the subscriptions were restored.** A pull
+  that was on its way before does not end it.
+- **`runTask` fails when the write of the org's last change fails** (§10 step 5), and the task is
+  claimed again. Before, that write was sent without waiting and a failure was only logged.
+- **A task's payload** is the doc member, and the decoder is strict, so an entry that does not
+  decode is still discarded (§5.5).
+- **The renewal** sends one call per org and waits for none of them, so a shard that does not
+  answer delays no other org's leases. `NOGROUP` means that the queue is gone.
+- **A stop** takes effect at the start of an iteration and before tasks are started, never
+  between the calls of an org step.
+- **`getTime(org)`** takes the org whose node it reads.
+
+Tests:
+- `npm test`: 236 tests on a single node, of which 2 are skipped because they need sentinels.
+  The whole suite last ran on 2026-12-02, on Valkey 9.1.2, with everything that was decided
+  that day. On 2026-11-25, before step 6, it also passed on the floor of this plan: Valkey
+  7.2.16 and Redis 7.0.15.
+- `npm run test:cluster`: the same suite against three primaries (§8.7), and a second entry in
+  the CI matrix. 231 tests pass, and 5 are skipped: 3 test what only a single node has, and 2
+  need sentinels. It last ran on 2026-12-02 too.
+- `npm run test:sentinel`: the same suite against a primary, a replica and three sentinels
+  (§8.9), and a third entry in the CI matrix. 233 tests pass, and the 3 for a single node are
+  skipped. It last ran on 2026-12-02. The CI workflow itself has not run with any of its three
+  entries: nothing of this is pushed.
+- **The suite's lifetime and ping.** It keeps `minMessageLifetime` at 3 s, and its hubs set
+  `stream.pingInterval` to 750 ms, which the stream reads when it opens its first subscription.
+  Production code has no such setting. A lifetime of 20 s was tried first: every test waits
+  until the streams of the test before it are trimmed, so nearly every test then took 21 s, and
+  the suite was heading for about 50 minutes instead of 10.
+- **What stays at the edge with 3 s:** one test syncs 100 large documents and keeps the server's
+  event loop busy for two to three seconds. A ping then counts as unanswered although its
+  answer is waiting in the socket, the silence comes to more than 2 s, and a pull that returns
+  after the third second closes its document's sockets. The clients reconnect and the test
+  passes. In the two full runs of 2026-12-01 that closed 27 sockets on a single node and 93 on
+  the cluster, in those of 2026-12-02 none and 2. Earlier runs had the same unanswered pings
+  and no close. A lifetime of 5 s to 6 s in the suite would leave room, for about 2 s more per
+  test.
+  - **The runs of 2026-12-02 after Sentinel support:** no socket on a single node, 73 on the
+    cluster and 201 with sentinels. With sentinels the same test closed its 100 sockets twice,
+    and one socket was closed in the failover test: a failover is silent for four of the
+    suite's pings, which is its lifetime of 3 s to the millisecond.
+  - **The last runs of 2026-12-02,** with `RENAMENX` and the sentinel ping: none, 1 and 100.
+    With sentinels the test closed 97 of its sockets, the failover test 2 and another large
+    test 1. node-redis reported no socket timeout on a sentinel connection in that run.
+  - That the test closes more with sentinels in both rounds fits §6.4, where the ping waits
+    behind the test's commands. I did not isolate it.
+- **RESP2, once.** With `RESP: 2` in place of 3 in `redis/client.js`, the suite passed on a
+  single node on 2026-12-02, without the test of the RESP3 check. The cluster and the
+  sentinels did not run on RESP2.
+- `tests/subscriptions.tests.js` drives `DocSubscriptions` with a fake transport and a fake pull:
+  a lost notification, a restore within and past the limit, a late pull, a promise that no pull
+  reaches, a join at, above and below the known clocks, a join below a trimmed auth check and
+  below lost content, a join during a pull and after a late pull closed the document, and a pull
+  that never returns while another document goes on.
+- `tests/cluster.tests.js` spreads 12 orgs over every primary.
+- `tests/sentinel.tests.js` has the sentinels promote the replica twice: under two clients on two
+  servers, and before a cleanup pass. Both skip in the other modes.
+- **The nodes of the test cluster and of the sentinel setup ask for a password,** and the
+  sentinels for another one. The suite gives the nodes' password in the url. Before 2026-12-02 a
+  cluster got the url's user, password and TLS only on the connection that discovers the nodes:
+  node-redis uses a root node's options for nothing else. A client built the old way now fails
+  against the test cluster ("All the root nodes are unavailable").
+- `tests/shutdown.tests.js` starts `bin/yhub.js` against a fake server that knows no `HELLO`: the
+  process exits with 1 (§6.2).
+- `tests/stream.tests.js` drives the transport of §6.3 and §6.4 with a fake client: a sign starts
+  one silence at the last answered round, and the first answered round after it ends it.
+- `benchmarks/`: the suite ran on 2026-12-01 against 0.11.0 and against the working tree, on a
+  single node (§8.8). The suite changed after that comparison: every benchmark runs in an org of
+  its own, which is purged when the benchmark is over, the hubs run with the default
+  `minMessageLifetime`, and the join storm, the ramp and the flush storm are capped for memory.
+  `benchmarks/RESULTS.md` is one run of the working tree with these settings, on the same day
+  and machine: 40 benchmarks in 47 minutes, none failed, and none left a key, a row or an object
+  behind. That run is older than the join rule of 2026-12-02 (§6), so its joins still include
+  the pull that every joiner started.
+- A leak probe (not in the tree) ran eight cycles on one server and one worker: 1,000 clients on
+  505 new documents of a new org, with updates and presence, then compaction and trim. The heap
+  of the server and of the worker after a forced GC stayed between 26.8 and 29.7 MB, without a
+  trend. After each cycle the server held no subscription and no connection, Redis held the org
+  indexes and the org's empty queue, every document had one row and four objects, and no object
+  was without a row.
+- `tests/migrate.tests.js` seeds the 0.11 layout by hand, migrates it and lets a worker compact
+  it.

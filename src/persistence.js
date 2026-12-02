@@ -11,7 +11,7 @@ import * as object from 'lib0/object'
 import * as s from 'lib0/schema'
 // eslint-disable-next-line
 import * as t from './types.js'
-import { isSmallerRedisClock, redisClockToMs } from './stream.js'
+import { isSmallerRedisClock, redisClockToMs } from './redis/clock.js'
 import { logger, describeUrl } from './logger.js'
 
 const log = logger.child({ module: 'persistence' })

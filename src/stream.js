@@ -1,306 +1,292 @@
+/**
+ * `Stream`, the redis side of a hub, reachable as `yhub.stream` - and the document stream itself:
+ * one redis stream per document that holds what must be replayable (updates, prunes, tombstones,
+ * auth checks) until a worker has persisted it.
+ *
+ * This module is the composition root of `redis/`: it creates the redis instance with the scripts
+ * of every module, and wires its pub/sub transport and the pull into `DocSubscriptions`. The design
+ * is proposals/document-stream.md; `redis/keys.js` has the key layout.
+ */
+
 // eslint-disable-next-line
 import * as t from './types.js'
-import * as s from 'lib0/schema'
 import * as random from 'lib0/random'
-import * as number from 'lib0/number'
 import * as redis from 'redis'
 import * as promise from 'lib0/promise'
 import * as buffer from 'lib0/buffer'
 import * as array from 'lib0/array'
-import * as map from 'lib0/map'
 import * as math from 'lib0/math'
-import * as error from 'lib0/error'
 import * as time from 'lib0/time'
+import * as keys from './redis/keys.js'
+import * as global from './redis/global.js'
+import { createRedis } from './redis/client.js'
+import { DocSubscriptions } from './redis/subscriptions.js'
+import { scripts as awarenessScripts, readAwareness } from './redis/awareness.js'
+import { group, luaEnqueue, luaDequeue, scripts as orgTaskScripts, size as queueSize } from './redis/org-tasks.js'
+import { sanitizeRedisClock, isSmallerRedisClock, maxRedisClock, redisClockToMs, timeReplyToMs } from './redis/clock.js'
 import { logger } from './logger.js'
 
 const log = logger.child({ module: 'stream' })
 
 /**
- * @typedef {object} StreamSubscriber
- * @property {(docRef: t.DocRef, ms:Array<t.Message & { redisClock: string }>)=>any} onStreamMessage
- * @property {()=>void} destroy
- * @property {(code: number, message: string)=>void} closeWithError
- * @property {string} lastReceivedClock
+ * @typedef {import('./redis/subscriptions.js').Subscriber} StreamSubscriber
  */
 
 /**
- * @typedef {Pick<ReturnType<typeof redis.createClient>, 'withTypeMapping'>} RedisReadClient
+ * @typedef {import('./redis/subscriptions.js').StreamMessage} StreamMessage
  */
 
 /**
- * Percent-encode a docRef component for use inside a redis key.
+ * The scripts of the document stream. Every key they touch arrives through KEYS, so each call
+ * names its slot - the org's.
+ */
+const scripts = {
+  /**
+   * The content write (proposals/document-stream.md §4.1).
+   */
+  addMessage: redis.defineScript({
+    NUMBER_OF_KEYS: 4,
+    SCRIPT: `
+      -- KEYS[1]  the document's stream
+      -- KEYS[2]  the org's doc_updated
+      -- KEYS[3]  the org's task queue
+      -- KEYS[4]  the org's compaction_disabled
+      -- ARGV[1]  the doc member
+      -- ARGV[2]  "1" if the message changes the document (isContentMessage), "0" otherwise -
+      --          the message itself is an opaque lib0 blob, so this travels separately
+      -- ARGV[3]  the lib0-any encoded message
+      -- ARGV[4]  the document's notify channel
+      -- returns the stream id of the appended entry
+      ${luaEnqueue}
+      -- 1. the task: one per live stream with compaction enabled
+      if redis.call("EXISTS", KEYS[1]) == 0 and redis.call("SISMEMBER", KEYS[4], ARGV[1]) == 0 then
+        enqueue(KEYS[3], ARGV[1])
+      end
+      -- 2. the message
+      local id = redis.call("XADD", KEYS[1], "*", "m", ARGV[3])
+      if ARGV[2] == "1" then
+        redis.call("ZADD", KEYS[2], "GT", string.match(id, "^(%d+)"), ARGV[1])
+      end
+      -- 3. the notification: the servers that follow the document pull up to this id
+      redis.call("SPUBLISH", ARGV[4], cjson.encode({ type = "stream:v1", clock = id }))
+      return id
+    `,
+    /**
+     * @param {import('@redis/client').CommandParser} parser
+     * @param {string} docKey
+     * @param {string} docUpdatedKey
+     * @param {string} taskKey
+     * @param {string} compactionDisabledKey
+     * @param {string} member
+     * @param {boolean} isContent
+     * @param {Buffer} message
+     * @param {string} channel
+     */
+    parseCommand (parser, docKey, docUpdatedKey, taskKey, compactionDisabledKey, member, isContent, message, channel) {
+      log.debug({ key: docKey, messageSize: message.byteLength }, 'adding message')
+      parser.pushKey(docKey)
+      parser.pushKey(docUpdatedKey)
+      parser.pushKey(taskKey)
+      parser.pushKey(compactionDisabledKey)
+      parser.push(member, isContent ? '1' : '0', message, channel)
+    },
+    transformReply (reply) { return reply }
+  }),
+  /**
+   * The completion of a compact task: ack it, trim the stream, and either delete the emptied
+   * stream or enqueue the successor task.
+   */
+  trimMessages: redis.defineScript({
+    NUMBER_OF_KEYS: 3,
+    SCRIPT: `
+      -- KEYS[1]  the document's stream
+      -- KEYS[2]  the org's doc_updated
+      -- KEYS[3]  the org's task queue
+      -- ARGV[1]  minId: the last stream id the worker processed (the persisted row covers every
+      --          content entry up to it) - entries up to it may go
+      -- ARGV[2]  maxAgeMs: entries younger than this stay regardless (minMessageLifetime)
+      -- ARGV[3]  the compact task id to ack, or "" for none
+      -- ARGV[4]  the doc member
+      ${luaEnqueue}
+      local function incStreamId(id)
+        local ts, seq = string.match(id, "^(%d+)-?(%d*)$")
+        if seq == "" then seq = "0" end
+        return ts .. "-" .. (tonumber(seq) + 1)
+      end
+      local acked = redis.call("XACK", KEYS[3], "${group}", ARGV[3])
+      redis.call("XDEL", KEYS[3], ARGV[3])
+      -- acked == 0 means another worker reclaimed this task (long-running worker completing
+      -- late) and its trimMessages already ran — that invocation owns the stream's lifecycle.
+      -- A late worker must not touch the stream: trimming/DELeting it here could delete the
+      -- key while the successor task is still pending, so the next write would enqueue a
+      -- second compact task and spawn a concurrent task chain for the same document.
+      if acked == 1 then
+        local minidLifetime = (redis.call("TIME")[1] * 1000) - tonumber(ARGV[2])
+        local minid = ARGV[1]
+        local minidTs = tonumber(string.match(minid, "^(%d+)"))
+        if minidTs < minidLifetime then
+          minidLifetime = incStreamId(minid)
+        else
+          minidLifetime = tostring(minidLifetime)
+        end
+        redis.call("XTRIM", KEYS[1], "MINID", minidLifetime)
+        if redis.call("XLEN", KEYS[1]) == 0 then
+          redis.call("DEL", KEYS[1])
+          redis.call("ZREM", KEYS[2], ARGV[4])
+        else
+          enqueue(KEYS[3], ARGV[4])
+        end
+      end
+    `,
+    /**
+     * @param {import('@redis/client').CommandParser} parser
+     * @param {string} docKey
+     * @param {string} docUpdatedKey
+     * @param {string} taskKey
+     * @param {string} minId
+     * @param {number} maxAgeMs - in milliseconds
+     * @param {string} taskId
+     * @param {string} member
+     */
+    parseCommand (parser, docKey, docUpdatedKey, taskKey, minId, maxAgeMs, taskId, member) {
+      parser.pushKey(docKey)
+      parser.pushKey(docUpdatedKey)
+      parser.pushKey(taskKey)
+      parser.push(minId, maxAgeMs.toString(), taskId, member)
+    },
+    transformReply (reply) { return reply }
+  }),
+  disableCompaction: redis.defineScript({
+    NUMBER_OF_KEYS: 2,
+    SCRIPT: `
+      -- KEYS[1]  the org's compaction_disabled
+      -- KEYS[2]  the org's task queue
+      -- ARGV[1]  the doc member
+      ${luaDequeue}
+      redis.call("SADD", KEYS[1], ARGV[1])
+      dequeue(KEYS[2], ARGV[1])
+    `,
+    /**
+     * @param {import('@redis/client').CommandParser} parser
+     * @param {string} compactionDisabledKey
+     * @param {string} taskKey
+     * @param {string} member
+     */
+    parseCommand (parser, compactionDisabledKey, taskKey, member) {
+      parser.pushKey(compactionDisabledKey)
+      parser.pushKey(taskKey)
+      parser.push(member)
+    },
+    transformReply (reply) { return reply }
+  }),
+  enableCompaction: redis.defineScript({
+    NUMBER_OF_KEYS: 3,
+    SCRIPT: `
+      -- KEYS[1]  the org's compaction_disabled
+      -- KEYS[2]  the org's task queue
+      -- KEYS[3]  the document's stream
+      -- ARGV[1]  the doc member
+      ${luaEnqueue}
+      if redis.call("SREM", KEYS[1], ARGV[1]) == 1 and redis.call("EXISTS", KEYS[3]) == 1 then
+        enqueue(KEYS[2], ARGV[1])
+      end
+    `,
+    /**
+     * @param {import('@redis/client').CommandParser} parser
+     * @param {string} compactionDisabledKey
+     * @param {string} taskKey
+     * @param {string} docKey
+     * @param {string} member
+     */
+    parseCommand (parser, compactionDisabledKey, taskKey, docKey, member) {
+      parser.pushKey(compactionDisabledKey)
+      parser.pushKey(taskKey)
+      parser.pushKey(docKey)
+      parser.push(member)
+    },
+    transformReply (reply) { return reply }
+  }),
+  /**
+   * The clock of the node that holds the key.
+   */
+  nodeTime: redis.defineScript({
+    NUMBER_OF_KEYS: 1,
+    SCRIPT: 'return redis.call("TIME")',
+    /**
+     * @param {import('@redis/client').CommandParser} parser
+     * @param {string} key
+     */
+    parseCommand (parser, key) {
+      parser.pushKey(key)
+    },
+    /**
+     * @param {any} reply
+     * @return {Array<string>}
+     */
+    transformReply (reply) { return reply }
+  })
+}
+
+/**
+ * The clock of the last message in `messages` that changed the document (see `isContentMessage`),
+ * or `base` when none did - never below `base`, which is the clock the persisted rows carry.
  *
- * `encodeURIComponent` leaves `!'()*` unescaped, and `*` is a redis glob metacharacter - a docid
- * like `draft*` would otherwise widen any `KEYS`/`SCAN` pattern built from it to match foreign
- * documents. The rest of redis' glob syntax (`?`, `[`, `]`, `\`, `^`) is already escaped;  `-` is
- * only special inside `[..]`, which cannot occur once `[` is escaped. `:` is escaped too, so the
- * key's own separator stays unambiguous.
- *
- * @param {string} str
+ * @param {Array<t.Message & { redisClock: string }>} messages - in clock order
+ * @param {string} base
  */
-export const uriEncode = str => encodeURIComponent(str).replace(
-  /[!'()*]/g,
-  c => '%' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')
-)
-
-/**
- * Inverse of `uriEncode`. It is exactly `decodeURIComponent`: the extra characters `uriEncode`
- * escapes are ordinary `%XX` sequences, which `decodeURIComponent` already understands. Named
- * for symmetry, so call sites pair visibly and nobody has to re-derive that.
- *
- * @param {string} str
- */
-export const uriDecode = str => decodeURIComponent(str)
-
-// The ':room:'/'quarantine_room' redis key spellings — and these encode/decode function names,
-// which name that spelling — are deliberately kept during the room→docRef rename: changing the
-// on-wire key spelling is a rolling-upgrade concern and is deferred.
-/**
- * @param {t.DocRef} docRef
- * @param {string} prefix
- */
-export const encodeRoomName = (docRef, prefix) => `${prefix}:room:${uriEncode(docRef.org)}:${uriEncode(docRef.docid)}:${uriEncode(docRef.branch)}`
-
-/**
- * @param {string} rediskey
- * @param {string} expectedPrefix
- */
-export const decodeRoomName = (rediskey, expectedPrefix) => {
-  const match = rediskey.match(/^(.*):room:(.*):(.*):(.*?)$/)
-  if (match == null || match[1] !== expectedPrefix) {
-    throw new Error(`Malformed stream name! prefix="${match?.[1]}" expectedPrefix="${expectedPrefix}", rediskey="${rediskey}"`)
+export const lastContentClock = (messages, base) => {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (t.isContentMessage(messages[i].type)) return maxRedisClock(base, messages[i].redisClock)
   }
-  return { org: uriDecode(match[2]), docid: uriDecode(match[3]), branch: uriDecode(match[4]) }
+  return base
 }
 
 /**
+ * The arguments of the `addMessage` script. `encoded` is the message as it is stored, for a
+ * caller that already holds it.
+ *
+ * @internal
+ * @param {Stream} stream
  * @param {t.DocRef} docRef
- * @param {string} prefix
- * @param {string} qid
+ * @param {{ type: t.Message['type'] }} m
+ * @param {Buffer} [encoded]
+ * @return {[string, string, string, string, string, boolean, Buffer, string]}
  */
-export const encodeQuarantineName = (docRef, prefix, qid) => `${prefix}:quarantine_room:${uriEncode(docRef.org)}:${uriEncode(docRef.docid)}:${uriEncode(docRef.branch)}:${qid}`
+export const addMessageArgs = (stream, docRef, m, encoded = Buffer.from(buffer.encodeAny(m))) => [
+  keys.encodeDocKey(docRef, stream.prefix),
+  keys.encodeDocUpdatedKey(docRef.org, stream.prefix),
+  keys.encodeTaskKey(docRef.org, stream.prefix),
+  keys.encodeCompactionDisabledKey(docRef.org, stream.prefix),
+  keys.encodeDocMember(docRef),
+  t.isContentMessage(m.type),
+  encoded,
+  keys.encodeNotifyChannel(docRef, stream.prefix)
+]
 
 /**
- * The zset of `org`'s documents with live stream content, scored by the ms of the stream id of
- * their last change (see `isContentMessage`; the `addMessage` script adds the member, `trimMessages`
- * removes it together with the emptied stream - the two share a lifetime). It is the fresh half of
- * the updated-documents listing; the persisted half is `yhub_ydoc_v1.created` and the tombstones.
- * The braces around the org are a redis cluster hash tag - inert until the stream keys carry the
- * same tag.
+ * Read the entries of `docRef`'s stream after `clock`: its messages, and the id of the last entry
+ * read - `clock` itself if there was none.
  *
- * @param {string} org
- * @param {string} prefix
- */
-export const encodeDocUpdatedKey = (org, prefix) => `${prefix}:doc_updated:{${uriEncode(org)}}`
-
-/**
+ * @internal
+ * @param {Stream} stream
  * @param {t.DocRef} docRef
- */
-export const encodeDocUpdatedMember = docRef => `${uriEncode(docRef.docid)}:${uriEncode(docRef.branch)}`
-
-/**
- * The zset of every org that ever changed a document, one member `{org}:{t}` per org
- * (`encodeOrgUpdatedMember` - `t` being the org's last-change clock in `encodeOrgLastChangeKey`),
- * scored by when this index *learned* of that change: the redis TIME (ms) of the `updateOrgsScript`
- * call that raised `t` - raised past the latest stamp when the clock is behind it, so each call
- * stamps strictly after every earlier one, even when redis's clock steps back (a failover to a
- * replica whose clock is behind, an NTP step). And never below `t` itself: after such a step a
- * stream keeps its ids ahead of the clock, and `GET /updated/v1/{org}` lists a change only once
- * the clock passed it - a cursor that moved past the org before then would never list it again
- * (its `t` stays put while the clock catches up). The learn clock can thus run a ms ahead in a
- * burst of calls, or as far as a step went until the clock catches up. It is the cursor of the global
- * updated listing (`GET /updated/v1`): each
- * process writes its orgs in batches (`markOrgUpdated`), so a change can reach the index well
- * after its own clock - a cursor over the change clocks would skip it, one over the learn clock
- * cannot. One range read returns org, `t` and learn clock alike.
- *
- * `updateOrgsScript` swaps an org's member when its `t` goes up, finding the old one through the
- * hash. Neither key may therefore be edited by hand: a member the hash no longer names would be
- * listed forever. Neither carries a TTL, so `volatile-lru` (DEPLOYMENT.md) never evicts them.
- *
- * Written through `updateOrgsScript` only: by every process from its own `addMessage` calls, by the
- * worker right before it trims a stream (which repairs a batch lost in a crash), and by
- * `unsafePersistDoc`. It starts empty - an org enters with its first change after the deployment,
- * or when the worker compacts one of its documents, with that document's last change (which can be
- * older than the org's).
- *
- * The braces are a redis cluster hash tag shared with `encodeOrgLastChangeKey`: the script and the
- * reads of `Stream.getUpdatedOrgs` touch both keys, which must therefore live in one slot.
- *
- * @param {string} prefix
- */
-export const encodeOrgUpdatedKey = prefix => `${prefix}:org_updated:{orgs}`
-
-/**
- * The hash of every org's last-change clock: org → the ms of the stream id of its last content
- * message (the max over its documents' `doc_updated` scores). Only ever raised - see
- * `updateOrgsScript`. It names each org's member in `encodeOrgUpdatedKey`, whose hash tag it shares.
- *
- * @param {string} prefix
- */
-export const encodeOrgLastChangeKey = prefix => `${prefix}:org_last_change:{orgs}`
-
-/**
- * `updateOrgsScript` builds the same string.
- *
- * @param {string} org
- * @param {string|number} t
- */
-export const encodeOrgUpdatedMember = (org, t) => `${org}:${t}`
-
-/**
- * Splits at the last colon - `t` is digits, the org may contain colons.
- *
- * @param {string} member
- * @return {{ org: string, t: number }}
- */
-export const decodeOrgUpdatedMember = member => {
-  const i = member.lastIndexOf(':')
-  return { org: member.slice(0, i), t: number.parseInt(member.slice(i + 1)) }
-}
-
-/**
- * @param {Array<string>} reply - of TIME: seconds, microseconds
- */
-const timeReplyToMs = ([seconds, microseconds]) => number.parseInt(seconds) * 1000 + math.floor(number.parseInt(microseconds) / 1000)
-
-/**
- * Raise orgs' last-change clocks, and stamp every org whose clock went up with the time the index
- * learned of it - swapping its member for one with the new `t`. Both members are built from the
- * string the hash holds, so the old one is always found. The stamp is TIME, or the latest stamp + 1
- * if that is higher: stamps strictly increase - and at least the org's `t`, a stream clock that can
- * run ahead of TIME (see `encodeOrgUpdatedKey`). An org whose clock did not go up keeps
- * its stamp: whatever it reports was already learned - stamped after that change happened - so
- * restamping would only list it again (the worker reports every compacted document's clock).
- */
-const updateOrgsScript = `
-  -- KEYS[1]  the learned zset (encodeOrgUpdatedKey)
-  -- KEYS[2]  the last-change hash (encodeOrgLastChangeKey)
-  -- ARGV     org, t pairs - t: unix ms of the org's last change
-  local time = redis.call("TIME")
-  local now = time[1] * 1000 + math.floor(time[2] / 1000)
-  local latest = redis.call("ZRANGE", KEYS[1], -1, -1, "WITHSCORES")
-  if latest[2] then now = math.max(now, tonumber(latest[2]) + 1) end
-  for i = 1, #ARGV, 2 do
-    local org, t = ARGV[i], ARGV[i + 1]
-    local known = redis.call("HGET", KEYS[2], org)
-    if known == false or tonumber(t) > tonumber(known) then
-      if known then redis.call("ZREM", KEYS[1], org .. ":" .. known) end
-      redis.call("HSET", KEYS[2], org, t)
-      redis.call("ZADD", KEYS[1], math.max(now, tonumber(t)), org .. ":" .. t)
-    end
-  end
-`
-
-/**
- * @param {string} member
- * @return {{ docid: string, branch: string }}
- */
-export const decodeDocUpdatedMember = member => {
-  const i = member.indexOf(':')
-  return { docid: uriDecode(member.slice(0, i)), branch: uriDecode(member.slice(i + 1)) }
-}
-
-/**
- * Map a clock whose sequence is not a number to the valid stream id `${ms}-0`. Older releases
- * stamped the rows of `unsafePersistDoc` with `${ms}-I`, which redis rejects - and a single
- * rejected id fails the shared `XREAD` of every document subscribed on the server.
- *
  * @param {string} clock
- * @return {string}
+ * @return {Promise<{ messages: Array<StreamMessage>, lastClock: string }>}
  */
-export const sanitizeRedisClock = clock => {
-  const [ms, seq] = clock.split('-')
-  return seq == null || /^\d+$/.test(seq) ? clock : `${ms}-0`
-}
-
-/**
- * A non-numeric sequence (see `sanitizeRedisClock`) counts as 0.
- *
- * @param {string} a
- * @param {string} b
- * @return {boolean} iff a < b
- */
-export const isSmallerRedisClock = (a, b) => {
-  const [a1, a2] = a.split('-')
-  const [b1, b2] = b.split('-')
-  const a1n = number.parseInt(a1)
-  const b1n = number.parseInt(b1)
-  return a1n < b1n || (a1n === b1n && (number.parseInt(a2) || 0) < (number.parseInt(b2) || 0))
-}
-
-/**
- * @param {string} a
- * @param {string} b
- * @return {string}
- */
-export const maxRedisClock = (a, b) => isSmallerRedisClock(a, b) ? b : a
-
-/**
- * The unix ms of a redis clock (`${ms}-${seq}`) - `yhub_ydoc_v1.created` of a row stamped with it.
- *
- * @param {string} clock
- * @return {number}
- */
-export const redisClockToMs = clock => number.parseInt(clock.split('-')[0])
-
-/**
- * @param {string} a
- * @param {string} b
- * @return {string}
- */
-export const minRedisClock = (a, b) => isSmallerRedisClock(a, b) ? a : b
-
-/**
- * Raise the last-change clock of each org, stamping the orgs whose clock went up as learned now
- * (see `updateOrgsScript`) - a lower clock than the stored one is ignored.
- *
- * @internal - not part of the public api, which only reads the index (`Stream.getUpdatedOrgs`)
- * @param {Stream} stream
- * @param {Map<string, number>} orgs org → unix ms of its last change
- */
-export const writeOrgsUpdated = async (stream, orgs) => {
-  await stream.redis.updateOrgs(stream.orgUpdatedKey, stream.orgLastChangeKey, orgs)
-}
-
-/**
- * Note that `org` changed at `ms`. Collected per process and written by the next
- * `flushOrgUpdates`, at most `orgUpdatedFlushInterval` later. After `destroy` the mark is dropped
- * - the change is on the stream, and the worker's write before trimming reports it.
- *
- * @internal - not part of the public api
- * @param {Stream} stream
- * @param {string} org
- * @param {number} ms
- */
-export const markOrgUpdated = (stream, org, ms) => {
-  if (stream._destroyed) return
-  if ((stream._orgUpdates.get(org) ?? -1) < ms) stream._orgUpdates.set(org, ms)
-  stream._orgUpdatesTimeout ??= setTimeout(() => {
-    stream._orgUpdatesTimeout = null
-    flushOrgUpdates(stream)
-  }, stream.orgUpdatedFlushInterval)
-}
-
-/**
- * Write the orgs collected by `markOrgUpdated` in one request. A failed write is merged back and
- * retried with the next flush (dropped after `destroy`, like any mark). While redis is unreachable
- * the write is not sent at all and fails the same way: node-redis would queue it until redis is
- * back, and each flush meanwhile would queue another.
- *
- * @internal - not part of the public api
- * @param {Stream} stream
- */
-export const flushOrgUpdates = async stream => {
-  const batch = stream._orgUpdates
-  if (batch.size === 0) return
-  stream._orgUpdates = new Map()
-  try {
-    if (!stream.redis.isReady) throw error.create('redis is not ready')
-    await writeOrgsUpdated(stream, batch)
-  } catch (err) {
-    log.error({ err, orgCount: batch.size }, 'error flushing updated orgs')
-    batch.forEach((ms, org) => markOrgUpdated(stream, org, ms))
+export const readMessages = async (stream, docRef, clock) => {
+  const id = sanitizeRedisClock(clock || '0')
+  const reads = /** @type {Array<{ messages: Array<{ id: Buffer, message: Record<string, Buffer> }> }> | null} */ (await stream.redis.withTypeMapping({
+    [redis.RESP_TYPES.BLOB_STRING]: Buffer
+  }).xRead({ key: keys.encodeDocKey(docRef, stream.prefix), id }))
+  const entries = reads?.[0]?.messages ?? []
+  return {
+    lastClock: entries.length > 0 ? array.last(entries).id.toString() : id,
+    // an entry without a message is the NOP that `quarantine` leaves behind
+    messages: entries.filter(entry => entry.message.m != null).map(entry => {
+      const m = buffer.decodeAny(/** @type {Uint8Array<ArrayBuffer>} */ (entry.message.m))
+      m.redisClock = entry.id.toString()
+      return m
+    })
   }
 }
 
@@ -326,7 +312,7 @@ export class Stream {
      */
     this.cacheTtl = config.redis.cacheTtl ?? 5
     /**
-     * Ms between flushes of the orgs this process changed to `encodeOrgUpdatedKey`. (default: 1000)
+     * Ms between flushes of the orgs this process wrote to (see `redis/global.js`). (default: 1000)
      */
     this.orgUpdatedFlushInterval = config.redis.orgUpdatedFlushInterval ?? 1000
     /**
@@ -334,10 +320,11 @@ export class Stream {
      * connections.
      */
     this.closeTimeout = 10000
-    this.orgUpdatedKey = encodeOrgUpdatedKey(this.prefix)
-    this.orgLastChangeKey = encodeOrgLastChangeKey(this.prefix)
+    this.orgUpdatedKey = keys.encodeOrgUpdatedKey(this.prefix)
+    this.orgLastChangeKey = keys.encodeOrgLastChangeKey(this.prefix)
     /**
-     * org → ms of its last change, not yet flushed to `orgUpdatedKey`
+     * org → ms of its last change (0: written to without a change), not yet flushed to the
+     * global slot
      *
      * @type {Map<string, number>}
      */
@@ -346,226 +333,84 @@ export class Stream {
      * @type {ReturnType<typeof setTimeout>|null}
      */
     this._orgUpdatesTimeout = null
-    this.workerStreamName = this.prefix + ':worker'
-    this.workerGroupName = this.prefix + ':worker'
-    this.compactionDisabledSetName = this.prefix + ':compaction_disabled'
+    this.nextTaskKey = keys.encodeNextTaskKey(this.prefix)
+    this.cleanupKey = keys.encodeCleanupKey(this.prefix)
     this._destroyed = false
     /**
-     * lastReceivedId: the last id we received. Next time we fetch we will request lastReceivedId+1.
-     * A sub doesn't receive subs that are smaller/equal to lastReceivedId.
+     * The redis of `redis.mode` (see `redis/client.js`): the client, its primaries and the
+     * transport of its subscriptions.
      *
-     * @type {Map<string, { lastReceivedClock: string, subs: Set<StreamSubscriber> }>}
+     * @internal
      */
-    this.subs = new Map()
+    this.instance = createRedis(config, { ...scripts, ...global.scripts, ...orgTaskScripts, ...awarenessScripts })
+    this.redis = this.instance.client
     /**
-     * Will be merged into subs on the next sub iteration.
-     *
-     * @type {Map<string, { lastReceivedClock: string, subs: Set<StreamSubscriber> }>}
+     * Ms between the pings on the pub/sub connections (see `redis/pubsub.js`), read when the
+     * first subscription opens them. A silence is measured from the last answered ping and can
+     * end with the next one, so it lasts up to two intervals when nothing was lost. It is held
+     * against `minMessageLifetime`, which a server therefore needs to be at least four
+     * intervals, 20 seconds - with less, a reconnect counts as a silence that lasted too long,
+     * and closes the server's sockets.
      */
-    this.subUpdates = new Map()
-    const redisClientOptions = config.redis.clientOptions ?? {}
-    this.redisClientConf = /** @type {import('@redis/client').RedisClientOptions} */ ({
-      ...redisClientOptions,
-      url: config.redis.url,
-      socket: /** @type {import('@redis/client').RedisClientOptions['socket']} */ ({
-        connectTimeout: 20000,
-        /**
-         * @param {number} retries
-         */
-        reconnectStrategy: retries => {
-          if (retries > 1000) {
-            log.fatal('Unable to connect to redis, max attempts reached, closing yhub')
-            process.exit(1)
-          }
-          const delay = math.min(retries * 10, 3000)
-          log.warn({ retries, delayMs: delay }, 'redis reconnecting')
-          return delay
-        },
-        ...redisClientOptions?.socket,
-        ...config.redis.socket
-      })
-    })
-    this.redis = redis.createClient({
-      ...this.redisClientConf,
-      // scripting: https://github.com/redis/node-redis/#lua-scripts
-      scripts: {
-        ...this.redisClientConf.scripts,
-        addMessage: redis.defineScript({
-          NUMBER_OF_KEYS: 2,
-          SCRIPT: `
-            -- KEYS[1]  the document's stream (encodeRoomName)
-            -- KEYS[2]  the org's updated-documents zset (encodeDocUpdatedKey)
-            -- ARGV[1]  the document's member in that zset (encodeDocUpdatedMember)
-            -- ARGV[2]  "1" if the message changes the document (isContentMessage), "0" otherwise -
-            --          the message itself is an opaque lib0 blob, so this travels separately
-            -- ARGV[3]  the lib0-any encoded message
-            -- returns the stream id of the appended entry
-            if redis.call("EXISTS", KEYS[1]) == 0 and redis.call("SISMEMBER", "${this.compactionDisabledSetName}", KEYS[1]) == 0 then
-              redis.call("XADD", "${this.workerStreamName}", "*", "compact", KEYS[1])
-              redis.call("XREADGROUP", "GROUP", "${this.workerGroupName}", "pending", "COUNT", 1, "STREAMS", "${this.workerStreamName}", ">")
-            end
-            local id = redis.call("XADD", KEYS[1], "*", "m", ARGV[3])
-            if ARGV[2] == "1" then
-              redis.call("ZADD", KEYS[2], "GT", string.match(id, "^(%d+)"), ARGV[1])
-            end
-            return id
-          `,
-          /**
-           * @param {import('@redis/client').CommandParser} parser
-           * @param {string} key
-           * @param {string} docUpdatedKey
-           * @param {string} member
-           * @param {boolean} isContent
-           * @param {Buffer} message
-           */
-          parseCommand (parser, key, docUpdatedKey, member, isContent, message) {
-            log.debug({ key, messageSize: message.byteLength }, 'adding message')
-            parser.pushKey(key)
-            parser.pushKey(docUpdatedKey)
-            parser.push(member, isContent ? '1' : '0', message)
-          },
-          transformReply (reply) { return reply }
-        }),
-        trimMessages: redis.defineScript({
-          NUMBER_OF_KEYS: 2,
-          SCRIPT: `
-            -- KEYS[1]  the document's stream (encodeRoomName)
-            -- KEYS[2]  the org's updated-documents zset (encodeDocUpdatedKey)
-            -- ARGV[1]  minId: the last stream id the worker processed (the persisted row covers every
-            --          content entry up to it) - entries up to it may go
-            -- ARGV[2]  maxAgeMs: entries younger than this stay regardless (minMessageLifetime)
-            -- ARGV[3]  the compact task id to ack, or "" for none
-            -- ARGV[4]  the document's member in the zset (encodeDocUpdatedMember)
-            local function incStreamId(id)
-              local ts, seq = string.match(id, "^(%d+)-?(%d*)$")
-              if seq == "" then seq = "0" end
-              return ts .. "-" .. (tonumber(seq) + 1)
-            end
-            local acked = redis.call("XACK", "${this.workerStreamName}", "${this.workerGroupName}", ARGV[3])
-            redis.call("XDEL", "${this.workerStreamName}", ARGV[3])
-            -- acked == 0 means another worker reclaimed this task (long-running worker completing
-            -- late) and its trimMessages already ran — that invocation owns the stream's lifecycle.
-            -- A late worker must not touch the stream: trimming/DELeting it here could delete the
-            -- key while the successor task is still pending, so the next write would enqueue a
-            -- second compact task and spawn a concurrent task chain for the same document.
-            if acked == 1 then
-              local minidLifetime = (redis.call("TIME")[1] * 1000) - tonumber(ARGV[2])
-              local minid = ARGV[1]
-              local minidTs = tonumber(string.match(minid, "^(%d+)"))
-              if minidTs < minidLifetime then
-                minidLifetime = incStreamId(minid)
-              else
-                minidLifetime = tostring(minidLifetime)
-              end
-              redis.call("XTRIM", KEYS[1], "MINID", minidLifetime)
-              if redis.call("XLEN", KEYS[1]) == 0 then
-                redis.call("DEL", KEYS[1])
-                redis.call("ZREM", KEYS[2], ARGV[4])
-              else
-                redis.call("XADD", "${this.workerStreamName}", "*", "compact", KEYS[1])
-                redis.call("XREADGROUP", "GROUP", "${this.workerGroupName}", "pending", "COUNT", 1, "STREAMS", "${this.workerStreamName}", ">")
-              end
-            end
-          `,
-          /**
-           * @param {import('@redis/client').CommandParser} parser
-           * @param {string} streamName
-           * @param {string} docUpdatedKey
-           * @param {string} minId
-           * @param {number} maxAgeMs - in milliseconds
-           * @param {string} taskId
-           * @param {string} member
-           */
-          parseCommand (parser, streamName, docUpdatedKey, minId, maxAgeMs, taskId, member) {
-            parser.pushKey(streamName)
-            parser.pushKey(docUpdatedKey)
-            parser.push(minId, maxAgeMs.toString(), taskId, member)
-          },
-          transformReply (reply) { return reply }
-        }),
-        disableCompaction: redis.defineScript({
-          NUMBER_OF_KEYS: 1,
-          SCRIPT: `
-            redis.call("SADD", "${this.compactionDisabledSetName}", KEYS[1])
-            local tasks = redis.call("XRANGE", "${this.workerStreamName}", "-", "+")
-            for _, task in ipairs(tasks) do
-              if task[2][1] == "compact" and task[2][2] == KEYS[1] then
-                redis.call("XACK", "${this.workerStreamName}", "${this.workerGroupName}", task[1])
-                redis.call("XDEL", "${this.workerStreamName}", task[1])
-              end
-            end
-          `,
-          /**
-           * @param {import('@redis/client').CommandParser} parser
-           * @param {string} streamName
-           */
-          parseCommand (parser, streamName) {
-            parser.pushKey(streamName)
-          },
-          transformReply (reply) { return reply }
-        }),
-        enableCompaction: redis.defineScript({
-          NUMBER_OF_KEYS: 1,
-          SCRIPT: `
-            if redis.call("SREM", "${this.compactionDisabledSetName}", KEYS[1]) == 1 and redis.call("EXISTS", KEYS[1]) == 1 then
-              redis.call("XADD", "${this.workerStreamName}", "*", "compact", KEYS[1])
-              redis.call("XREADGROUP", "GROUP", "${this.workerGroupName}", "pending", "COUNT", 1, "STREAMS", "${this.workerStreamName}", ">")
-            end
-          `,
-          /**
-           * @param {import('@redis/client').CommandParser} parser
-           * @param {string} streamName
-           */
-          parseCommand (parser, streamName) {
-            parser.pushKey(streamName)
-          },
-          transformReply (reply) { return reply }
-        }),
-        updateOrgs: redis.defineScript({
-          NUMBER_OF_KEYS: 2,
-          SCRIPT: updateOrgsScript,
-          /**
-           * @param {import('@redis/client').CommandParser} parser
-           * @param {string} learnedKey
-           * @param {string} lastChangeKey
-           * @param {Map<string, number>} orgs org → unix ms of its last change
-           */
-          parseCommand (parser, learnedKey, lastChangeKey, orgs) {
-            parser.pushKey(learnedKey)
-            parser.pushKey(lastChangeKey)
-            orgs.forEach((t, org) => parser.push(org, t.toString()))
-          },
-          transformReply (reply) { return reply }
-        })
-      }
-    })
-    this.redis.on('error', /** @param {Error} err */ err => log.error({ err }, 'Redis client error'))
+    this.pingInterval = 5000
     /**
-     * Second instance to fetch things concurrent to the other connection.
-     *
-     * @type {ReturnType<typeof redis.createClient> | null}
+     * The documents this process follows for its connections.
      */
-    this.redisSubscriptions = null
-    this._subRunning = false
+    this.subscriptions = new DocSubscriptions({
+      createPubSub: handlers => this.instance.createPubSub(handlers, this.pingInterval),
+      pull: async (docRef, streamClock, awarenessClock) => {
+        const [stream, awareness] = await promise.all([
+          streamClock === null ? null : readMessages(this, docRef, streamClock),
+          awarenessClock === null ? null : readAwareness(this, docRef, awarenessClock)
+        ])
+        return { stream, awareness }
+      },
+      channelOf: docRef => keys.encodeNotifyChannel(docRef, this.prefix),
+      minMessageLifetime: this.minMessageLifetime
+    })
   }
 
   /**
-   * The current unix time in milliseconds, read from redis so that timestamps minted on
-   * different servers are comparable regardless of their local clock skew. Same clock domain as
-   * the stream ids, and therefore as `yhub_ydoc_v1.created`.
+   * The current unix time in milliseconds, read from the redis node that holds the keys of `org`,
+   * so that timestamps minted on different servers are comparable regardless of their local clock
+   * skew. Same clock domain as the stream ids of the org's documents, and therefore as
+   * `yhub_ydoc_v1.created`.
+   *
+   * @param {string} org
+   * @return {Promise<number>}
+   */
+  async getTime (org) {
+    return timeReplyToMs(await this.redis.nodeTime(keys.encodeDocUpdatedKey(org, this.prefix)))
+  }
+
+  /**
+   * The number of compact tasks of all orgs - a scan over every key.
    *
    * @return {Promise<number>}
    */
-  async getTime () {
-    return timeReplyToMs(await this.redis.time())
-  }
-
   async getPendingTasksSize () {
-    return this.redis.xLen(this.workerStreamName)
+    let size = 0
+    for await (const batch of this.redis.scanIterator({ MATCH: keys.taskKeyPattern(this.prefix), COUNT: 1000 })) {
+      const sizes = await promise.all(batch.map(key => queueSize(this, keys.decodeTaskKey(key, this.prefix))))
+      sizes.forEach(n => { size += n })
+    }
+    return size
   }
 
+  /**
+   * The keys of the document streams that exist - a scan over every key.
+   *
+   * @return {Promise<Array<string>>}
+   */
   async getActiveStreams () {
-    return this.redis.keys(`${this.prefix}:room:*`)
+    /**
+     * @type {Array<string>}
+     */
+    const streams = []
+    for await (const batch of this.redis.scanIterator({ MATCH: keys.docKeyPattern(this.prefix), COUNT: 1000 })) {
+      streams.push(...batch)
+    }
+    return streams
   }
 
   /**
@@ -582,22 +427,23 @@ export class Stream {
    * @return {Promise<{ docs: Array<{ docid: string, branch: string, t: number }>, now: number }>}
    */
   async getUpdatedDocs (org, { from, to, limit }) {
-    const [members, time] = /** @type {[Array<{ value: string, score: number }>, Array<string>]} */ (/** @type {unknown} */ (await this.redis.multi().zRangeWithScores(encodeDocUpdatedKey(org, this.prefix), from, to ?? '+inf', { BY: 'SCORE', ...(limit == null ? {} : { LIMIT: { offset: 0, count: limit } }) }).time().exec()))
-    return { docs: members.map(({ value, score }) => ({ ...decodeDocUpdatedMember(value), t: score })), now: timeReplyToMs(time) }
+    const [members, time] = /** @type {[Array<{ value: string, score: number }>, Array<string>]} */ (/** @type {unknown} */ (await this.redis.multi().zRangeWithScores(keys.encodeDocUpdatedKey(org, this.prefix), from, to ?? '+inf', { BY: 'SCORE', ...(limit == null ? {} : { LIMIT: { offset: 0, count: limit } }) }).time().exec()))
+    return { docs: members.map(({ value, score }) => ({ ...keys.decodeDocMember(value), t: score })), now: timeReplyToMs(time) }
   }
 
   /**
-   * One page of the orgs the index learned a change of after `since` (a learn clock - see
-   * `encodeOrgUpdatedKey` - exclusive), oldest first, each with its last-change clock `t`, and the
-   * cursor `next` of the following page. The page never splits a learned millisecond, so `limit` is
-   * soft. Without `limit` the page holds every org learned after `since`.
+   * One page of the orgs the index learned a change of after `since`, oldest first, each with its
+   * last-change clock `t`, and the cursor `next` of the following page. `since` and `next` are
+   * learn clocks (see `redis/global.js`): `<ms>-<seq>`, or a plain `<ms>`, which is read as
+   * `<ms>-0`. `since` is exclusive. Every org has a learn clock of its own, so the page holds at
+   * most `limit` orgs. Without `limit` it holds every org learned after `since`.
    *
-   * Stamps strictly increase (`updateOrgsScript`), so whatever is stamped after a read is past its
+   * Stamps strictly increase (`updateOrgs`), so whatever is stamped after a read is past its
    * `next`. And `next` never names the millisecond the page was read in (redis TIME, read in the
    * same transaction right after the index): the orgs learned in it are listed again on the next
    * page, so the change of a listed org that a consumer looks up within that millisecond is not
    * missed (`GET /updated/v1/{org}` ends before the current millisecond). A page that lists orgs
-   * can therefore return `next === since`.
+   * can therefore return the `since` it was asked with as `next`.
    *
    * `orgs` restricts the page to the listed orgs - only their entries are read, so the cost follows
    * the list, not the number of orgs in the index. An empty list lists no org. `'*'` reads the index
@@ -605,162 +451,25 @@ export class Stream {
    * normalized global `orgs` facet already has): an org named twice would be listed twice.
    *
    * @param {object} page
-   * @param {number} page.since
+   * @param {string} page.since
    * @param {number} [page.limit]
    * @param {'*' | Array<string>} page.orgs
-   * @return {Promise<{ orgs: Array<{ org: string, t: number }>, next: number }>}
+   * @return {Promise<{ orgs: Array<{ org: string, t: number }>, next: string }>}
    */
-  async getUpdatedOrgs ({ since, limit, orgs }) {
-    /**
-     * @type {Array<{ org: string, t: number, learned: number }>}
-     */
-    let page
-    let now
-    if (orgs === '*') {
-      const reply = /** @type {[Array<{ value: string, score: number }>, Array<string>]} */ (/** @type {unknown} */ (await this.redis.multi().zRangeWithScores(this.orgUpdatedKey, `(${since}`, '+inf', { BY: 'SCORE', ...(limit == null ? {} : { LIMIT: { offset: 0, count: limit } }) }).time().exec()))
-      now = timeReplyToMs(reply[1])
-      let members = reply[0]
-      if (limit != null && members.length >= limit) {
-        // the millisecond at the end of a full page is read whole - an org restamped in between is above it
-        const cut = array.last(members).score
-        members = members.filter(m => m.score < cut).concat(await this.redis.zRangeWithScores(this.orgUpdatedKey, cut, cut, { BY: 'SCORE' }))
-      }
-      page = members.map(({ value, score }) => ({ ...decodeOrgUpdatedMember(value), learned: score }))
-    } else {
-      if (orgs.length === 0) return { orgs: [], next: since }
-      const reply = /** @type {[Array<string|null>, Array<string>]} */ (/** @type {unknown} */ (await this.redis.multi().hmGet(this.orgLastChangeKey, orgs).time().exec()))
-      now = timeReplyToMs(reply[1])
-      const members = orgs.flatMap((org, i) => {
-        const t = reply[0][i]
-        return t == null ? [] : [encodeOrgUpdatedMember(org, t)]
-      })
-      // a member gone since the first read was restamped after it, above every stamp listed here - past `next`, so it is listed with its new stamp
-      const learned = members.length === 0 ? [] : await this.redis.zmScore(this.orgUpdatedKey, members)
-      page = members.flatMap((member, i) => {
-        const l = learned[i]
-        return l == null || l <= since ? [] : [{ ...decodeOrgUpdatedMember(member), learned: l }]
-      }).sort((a, b) => a.learned - b.learned)
-      if (limit != null && page.length > limit) {
-        const cut = page[limit - 1].learned
-        page = page.filter(e => e.learned <= cut)
-      }
-    }
-    return { orgs: page.map(({ org, t }) => ({ org, t })), next: page.length > 0 ? math.max(since, math.min(array.last(page).learned, now - 1)) : since }
+  getUpdatedOrgs (page) {
+    return global.getUpdatedOrgs(this, page)
   }
 
   /**
-   * Pull messages for all subscribed streams until no subscriber is left.
+   * The entries of each document's stream after its clock. A document without such entries is
+   * left out of the result.
    *
-   * `_subRunning` must be released on *every* exit path. A throw that left it set (a failing
-   * `connect()`, most likely) would make every later `subscribe` believe a loop is already
-   * running, and the process would silently stop delivering stream messages.
+   * @param {Array<{ docRef: t.DocRef, clock: string }>} docRefs docRef-clock pairs
+   * @return {Promise<Array<{ docRef: t.DocRef, messages: Array<StreamMessage>, lastClock: string }>>}
    */
-  async _runSub () {
-    if (this._subRunning) return
-    this._subRunning = true
-    try {
-      let redisSubscriptions = this.redisSubscriptions
-      if (redisSubscriptions === null) {
-        redisSubscriptions = redis.createClient(this.redisClientConf)
-        redisSubscriptions.on('error', /** @param {Error} err */ err => log.error({ err }, 'Redis subscription client error'))
-        await redisSubscriptions.connect()
-        this.redisSubscriptions = redisSubscriptions
-      }
-      while (!this._destroyed && (this.subs.size > 0 || this.subUpdates.size > 0)) {
-        // update subs
-        this.subUpdates.forEach((update, streamName) => {
-          const s = map.setIfUndefined(this.subs, streamName, () => ({ lastReceivedClock: update.lastReceivedClock, subs: /** @type {Set<StreamSubscriber>} */ (new Set()) }))
-          if (isSmallerRedisClock(update.lastReceivedClock, s.lastReceivedClock)) {
-            s.lastReceivedClock = update.lastReceivedClock
-          }
-          update.subs.forEach(sub => s.subs.add(sub))
-        })
-        this.subUpdates.clear()
-        try {
-          const ms = await this.getMessages(array.from(this.subs.entries()).map(([docRef, s]) => ({ docRef, clock: s.lastReceivedClock })), { redisClient: redisSubscriptions, blocking: true })
-          let nsubCounter = 0
-          for (let i = 0; i < ms.length; i++) {
-            const m = ms[i]
-            const sub = this.subs.get(m.streamName)
-            if (sub != null) {
-              // subscribers at the same clock get the same array instance - `WSUser` memoizes the
-              // encoded frames on its identity, so it must not be mutated after the fan-out.
-              // Messages are in clock order, so the unseen ones are a suffix.
-              /**
-               * @type {Map<number, Array<t.Message & { redisClock: string }>>}
-               */
-              const slices = new Map()
-              sub.subs.forEach(s => {
-                const start = m.messages.findIndex(msg => isSmallerRedisClock(s.lastReceivedClock, msg.redisClock))
-                if (start >= 0) {
-                  const filteredMessages = map.setIfUndefined(slices, start, () => start === 0 ? m.messages : m.messages.slice(start))
-                  nsubCounter++
-                  try {
-                    s.onStreamMessage(m.docRef, filteredMessages)
-                    s.lastReceivedClock = m.lastClock
-                  } catch (err) {
-                    s.closeWithError(1011, 'unexpected error when sending stream data')
-                  }
-                }
-              })
-              sub.lastReceivedClock = m.lastClock
-            }
-          }
-          ms.length > 0 && log.debug({ messageCount: ms.length, subscriberCount: nsubCounter }, 'pulled messages and notified subscribers')
-        } catch (e) {
-          // `destroy` rejected the read
-          if (this._destroyed) break
-          log.error({ err: e }, 'error in subscription loop')
-          await promise.wait(3000)
-        }
-      }
-    } finally {
-      this._subRunning = false
-    }
-  }
-
-  /**
-   * @param {Array<{docRef: t.DocRef|string, clock: string}>} docRefs docRef-clock pairs
-   * @param {object} opts
-   * @param {RedisReadClient} [opts.redisClient]
-   * @param {boolean} [opts.blocking]
-   * @return {Promise<Array<{ docRef: t.DocRef, messages: Array<t.Message & { redisClock: string }>, lastClock: string, streamName: string }>>}
-   */
-  async getMessages (docRefs, { redisClient, blocking = false } = {}) {
-    if (docRefs.length === 0) {
-      await promise.wait(50)
-      return []
-    }
-    const streams = docRefs.map(asset => ({ key: s.$string.check(asset.docRef) ? asset.docRef : encodeRoomName(asset.docRef, this.prefix), id: sanitizeRedisClock(asset.clock || '0') }))
-    log.debug({ streamCount: streams.length }, 'retrieving messages')
-    const readClient = redisClient ?? this.redis
-    const reads = /** @type {Array<{name: Buffer, messages: Array<{id: Buffer, message: Record<string, Buffer>}>}> | null} */ (await readClient.withTypeMapping({
-      [redis.RESP_TYPES.BLOB_STRING]: Buffer
-    }).xRead(
-      streams,
-      blocking ? { BLOCK: 200, COUNT: 5000 } : {}
-    ))
-    /**
-     * @type {Array<{ docRef: t.DocRef, streamName: string, messages: Array<t.Message & { redisClock: string }>, lastClock: string }>}
-     */
-    const res = []
-    reads?.forEach(stream => {
-      const streamName = stream.name.toString()
-      res.push({
-        docRef: decodeRoomName(streamName, this.prefix),
-        streamName,
-        lastClock: array.last(stream.messages).id.toString(),
-        messages: stream.messages.filter(m => m.message.m != null).map(message => {
-          const dm = buffer.decodeAny(/** @type {Uint8Array<ArrayBuffer>} */ (message.message.m))
-          dm.redisClock = message.id.toString()
-          return dm
-        })
-      })
-    })
-    // allowlist, not a chain of exclusions - a new payload-free message type must not turn the
-    // fallback into a type error
-    log.debug({ messages: res.map(r => ({ stream: r.streamName, ms: r.messages.map(m => ({ type: m.type, size: (m.type === 'ydoc:update:v1' || m.type === 'awareness:v1' ? m.update : m.type === 'prune:v1' ? m.prune : null)?.byteLength, rclock: m.redisClock })) })) }, 'retrieved messages')
-    return res
+  async getMessages (docRefs) {
+    const reads = await promise.all(docRefs.map(({ docRef, clock }) => readMessages(this, docRef, clock)))
+    return reads.flatMap((read, i) => isSmallerRedisClock(docRefs[i].clock || '0', read.lastClock) ? [{ docRef: docRefs[i].docRef, ...read }] : [])
   }
 
   /**
@@ -768,9 +477,9 @@ export class Stream {
    * @param {t.Message} m
    */
   async addMessage (docRef, m) {
-    const isContent = t.isContentMessage(m.type)
-    const id = await this.redis.addMessage(encodeRoomName(docRef, this.prefix), encodeDocUpdatedKey(docRef.org, this.prefix), encodeDocUpdatedMember(docRef), isContent, Buffer.from(buffer.encodeAny(m)))
-    isContent && markOrgUpdated(this, docRef.org, redisClockToMs(id))
+    const id = await this.redis.addMessage(...addMessageArgs(this, docRef, m))
+    // every write marks its org: the flush lists the org for the workers (redis/global.js)
+    global.markOrgUpdated(this, docRef.org, t.isContentMessage(m.type) ? redisClockToMs(id) : 0)
     return id
   }
 
@@ -784,25 +493,29 @@ export class Stream {
    * after quarantine would otherwise see `EXISTS(live) == 0` and enqueue a second compact
    * task, causing two workers to persist the same `lastClock` concurrently (duplicate PK).
    *
+   * RENAMENX, not RENAME: with sentinels the client sends a transaction again when its
+   * connection drops before the answer. The second run finds the quarantine key and leaves it
+   * (it only adds a second NOP), where RENAME would move the NOP over the quarantined stream.
+   *
    * @param {t.DocRef} docRef
    * @returns {Promise<string | null>} the qid of the created quarantine, or null if nothing to quarantine
    */
   async quarantine (docRef) {
-    const live = encodeRoomName(docRef, this.prefix)
+    const live = keys.encodeDocKey(docRef, this.prefix)
     const qid = random.uuidv4()
-    const quar = encodeQuarantineName(docRef, this.prefix, qid)
+    const quar = keys.encodeQuarantineKey(docRef, this.prefix, qid)
     try {
       // the index entry goes too: the live key survives (the NOP), but the changes it indexed moved
       // away, and a listing that kept it would have pollers refetch a document whose fetch answers
       // the pre-quarantine state until compaction deletes the key
       await this.redis.multi()
-        .rename(live, quar)
+        .renameNX(live, quar)
         .xAdd(live, '*', { nop: '1' })
-        .zRem(encodeDocUpdatedKey(docRef.org, this.prefix), encodeDocUpdatedMember(docRef))
+        .zRem(keys.encodeDocUpdatedKey(docRef.org, this.prefix), keys.encodeDocMember(docRef))
         .exec()
     } catch (e) {
       const err = /** @type {any} */ (e)
-      // MULTI runs every queued command; if RENAME fails with "no such key" the XADD still
+      // MULTI runs every queued command; if RENAMENX fails with "no such key" the XADD still
       // ran and left an orphan NOP in the live stream. Clean it up and report the no-op.
       const renameErr = err.replies?.[0]
       if (renameErr instanceof Error && renameErr.message?.includes('no such key')) {
@@ -824,13 +537,13 @@ export class Stream {
   async getQuarantineStreams (docRef) {
     // safe to match on directly: `uriEncode` escapes every redis glob metacharacter, so no
     // org/docid/branch can widen this pattern beyond its own document
-    const pattern = `${encodeQuarantineName(docRef, this.prefix, '')}*`
+    const pattern = `${keys.encodeQuarantineKey(docRef, this.prefix, '')}*`
     /**
      * @type {Array<string>}
      */
     const qids = []
-    for await (const keys of this.redis.scanIterator({ MATCH: pattern, COUNT: 1000 })) {
-      keys.forEach(k => qids.push(k.slice(k.lastIndexOf(':') + 1)))
+    for await (const batch of this.redis.scanIterator({ MATCH: pattern, COUNT: 1000 })) {
+      batch.forEach(k => qids.push(k.slice(k.lastIndexOf(':') + 1)))
     }
     return qids
   }
@@ -845,16 +558,8 @@ export class Stream {
      * @type {Array<{ docRef: t.DocRef, qid: string }>}
      */
     const res = []
-    // SCAN rather than KEYS - this is on the delete path, and KEYS walks the whole keyspace
-    for await (const keys of this.redis.scanIterator({ MATCH: `${this.prefix}:quarantine_room:*`, COUNT: 1000 })) {
-      keys.forEach(k => {
-        const m = k.match(/^.*:quarantine_room:([^:]+):([^:]+):([^:]+):([^:]+)$/)
-        if (m == null) throw new Error(`Malformed quarantine key: ${k}`)
-        res.push({
-          docRef: { org: uriDecode(m[1]), docid: uriDecode(m[2]), branch: uriDecode(m[3]) },
-          qid: m[4]
-        })
-      })
+    for await (const batch of this.redis.scanIterator({ MATCH: keys.quarantineKeyPattern(this.prefix), COUNT: 1000 })) {
+      batch.forEach(k => res.push(keys.decodeQuarantineKey(k, this.prefix)))
     }
     return res
   }
@@ -869,15 +574,14 @@ export class Stream {
    * @returns {Promise<number>} number of messages re-injected
    */
   async unquarantine (docRef, qid) {
-    const quar = encodeQuarantineName(docRef, this.prefix, qid)
-    const live = encodeRoomName(docRef, this.prefix)
+    const quar = keys.encodeQuarantineKey(docRef, this.prefix, qid)
     // Quarantined streams are expected to be read-only after quarantine() — nothing in the
-    // system writes to `quarantine_room:*` keys. We rely on that here: we XRANGE the full
+    // system writes to `quarantine:*` keys. We rely on that here: we XRANGE the full
     // contents, then DEL the key in a follow-up write. If a concurrent writer could add to
     // the quarantine stream between these calls, the DEL would silently drop those messages.
-    const entries = await this.redis.withTypeMapping({
+    const entries = (await this.redis.withTypeMapping({
       [redis.RESP_TYPES.BLOB_STRING]: Buffer
-    }).xRange(quar, '-', '+')
+    }).xRange(quar, '-', '+')) ?? []
     const multi = this.redis.multi()
     // the reply index of the last re-injected content message - its id is the org's last change
     let lastContent = -1
@@ -891,13 +595,14 @@ export class Stream {
       // connections again, so they are dropped instead
       if (type !== 'auth:check:v1') {
         if (t.isContentMessage(type)) lastContent = queued
-        multi.addMessage(live, encodeDocUpdatedKey(docRef.org, this.prefix), encodeDocUpdatedMember(docRef), t.isContentMessage(type), /** @type {Buffer} */ (m))
+        multi.addMessage(...addMessageArgs(this, docRef, { type }, /** @type {Buffer} */ (m)))
         queued++
       }
     }
     multi.del(quar)
     const replies = await multi.exec()
-    if (lastContent >= 0) markOrgUpdated(this, docRef.org, redisClockToMs(/** @type {any} */ (replies[lastContent])))
+    // like every write: the flush lists the org for the workers
+    if (queued > 0) global.markOrgUpdated(this, docRef.org, lastContent >= 0 ? redisClockToMs(/** @type {any} */ (replies[lastContent])) : 0)
     log.info({ docRef, qid, count: entries.length }, 'unquarantined stream')
     return entries.length
   }
@@ -916,7 +621,7 @@ export class Stream {
    * @param {t.DocRef} docRef
    */
   async clearMessages (docRef) {
-    await this.redis.xTrim(encodeRoomName(docRef, this.prefix), 'MAXLEN', 0)
+    await this.redis.xTrim(keys.encodeDocKey(docRef, this.prefix), 'MAXLEN', 0)
     log.info({ docRef }, 'cleared stream')
   }
 
@@ -931,7 +636,7 @@ export class Stream {
   async deleteQuarantineStreams (docRef) {
     const qids = await this.getQuarantineStreams(docRef)
     if (qids.length > 0) {
-      await this.redis.del(qids.map(qid => encodeQuarantineName(docRef, this.prefix, qid)))
+      await this.redis.del(qids.map(qid => keys.encodeQuarantineKey(docRef, this.prefix, qid)))
       log.info({ docRef, count: qids.length }, 'deleted quarantine streams')
     }
     return qids.length
@@ -946,7 +651,7 @@ export class Stream {
    * @param {t.DocRef} docRef
    */
   async disableCompaction (docRef) {
-    await this.redis.disableCompaction(encodeRoomName(docRef, this.prefix))
+    await this.redis.disableCompaction(keys.encodeCompactionDisabledKey(docRef.org, this.prefix), keys.encodeTaskKey(docRef.org, this.prefix), keys.encodeDocMember(docRef))
     log.warn({ docRef }, 'disabled compaction')
   }
 
@@ -957,7 +662,8 @@ export class Stream {
    * @param {t.DocRef} docRef
    */
   async enableCompaction (docRef) {
-    await this.redis.enableCompaction(encodeRoomName(docRef, this.prefix))
+    await this.redis.enableCompaction(keys.encodeCompactionDisabledKey(docRef.org, this.prefix), keys.encodeTaskKey(docRef.org, this.prefix), keys.encodeDocKey(docRef, this.prefix), keys.encodeDocMember(docRef))
+    global.markOrgUpdated(this, docRef.org, 0)
     log.info({ docRef }, 'enabled compaction')
   }
 
@@ -967,52 +673,58 @@ export class Stream {
    * @return {Promise<Array<t.DocRef>>}
    */
   async getDisabledCompactionDocRefs () {
-    return (await this.redis.sMembers(this.compactionDisabledSetName)).map(k => decodeRoomName(k, this.prefix))
+    /**
+     * @type {Array<t.DocRef>}
+     */
+    const docRefs = []
+    for await (const batch of this.redis.scanIterator({ MATCH: keys.compactionDisabledKeyPattern(this.prefix), COUNT: 1000 })) {
+      await promise.all(batch.map(async key => {
+        const org = keys.decodeCompactionDisabledKey(key, this.prefix)
+        ;(await this.redis.sMembers(key)).forEach(member => docRefs.push({ org, ...keys.decodeDocMember(member) }))
+      }))
+    }
+    return docRefs
   }
 
   /**
-   * Close both redis clients. The commands sent before the call get up to `closeTimeout` to be
+   * Close the redis connections. The commands sent before the call get up to `closeTimeout` to be
    * answered, so the messages the closing connections just added still reach redis. Then whatever
-   * is still unanswered is rejected and both connections are dropped: neither an unresponsive nor
-   * an unreachable redis can hold `destroy`. The subscription loop exits when its current read is
-   * rejected.
+   * is still unanswered is rejected and the connections are dropped: neither an unresponsive nor
+   * an unreachable redis can hold `destroy`.
    */
   async destroy () {
     /** @type {any} */
     let timeout
     await promise.race([(async () => {
-      // replies arrive in order, so once the ping's reply has arrived, every write sent before it
-      // has been answered - and a timer later their org marks (a few promise hops behind each
-      // reply) have run, in time for the flush below. Sent while redis is reconnecting too: the writes queued meanwhile get
-      // their chance. A failed ping, a write that had to retry (NOSCRIPT) or one sent after this
-      // leaves its mark to the worker's repair.
-      await this.redis.ping().catch(() => {})
+      // a node's replies arrive in order, so once every node answered a ping, every write sent
+      // before it has been answered - and a timer later their org marks (a few promise hops behind
+      // each reply) have run, in time for the flush below. Sent while redis is reconnecting too:
+      // the writes queued meanwhile get their chance. A failed ping, a write that had to retry
+      // (NOSCRIPT) or one sent after this leaves its mark to the cleanup and the worker's repair.
+      await this.instance.primaries().then(nodes => promise.all(nodes.map(node => node.client.ping()))).catch(() => {})
       await promise.wait(0)
       this._destroyed = true
       // the orgs changed since the last flush
       if (this._orgUpdatesTimeout != null) clearTimeout(this._orgUpdatesTimeout)
       this._orgUpdatesTimeout = null
-      await flushOrgUpdates(this)
+      await global.flushOrgUpdates(this)
     })(), promise.create(resolve => { timeout = setTimeout(resolve, this.closeTimeout) })])
     clearTimeout(timeout)
     this._destroyed = true
     // `close()` would wait for every queued reply, and can't be aborted once called. `destroy()`
     // rejects the pending commands, which also ends the drain above if it ran out of time
-    this.redis.destroy()
-    this.redisSubscriptions?.destroy()
+    this.subscriptions.destroy()
+    this.instance.destroy()
   }
 
   /**
+   * Follow `docRef` for `subscriber`, from its cursors on (see `redis/subscriptions.js`).
+   *
    * @param {t.DocRef} docRef
    * @param {StreamSubscriber} subscriber
    */
   subscribe (docRef, subscriber) {
-    const streamName = encodeRoomName(docRef, this.prefix)
-    log.debug({ docRef, streamName }, 'subscribing')
-    const s = map.setIfUndefined(this.subUpdates, streamName, () => ({ lastReceivedClock: subscriber.lastReceivedClock, subs: /** @type {Set<StreamSubscriber>} */ (new Set()) }))
-    s.lastReceivedClock = minRedisClock(s.lastReceivedClock, subscriber.lastReceivedClock)
-    s.subs.add(subscriber)
-    this._runSub().catch(err => log.error({ err }, 'error running subscription loop'))
+    this.subscriptions.subscribe(docRef, subscriber)
   }
 
   /**
@@ -1020,80 +732,7 @@ export class Stream {
    * @param {StreamSubscriber} subscriber
    */
   unsubscribe (docRef, subscriber) {
-    const streamName = encodeRoomName(docRef, this.prefix)
-    const subUpdates = this.subUpdates.get(streamName)
-    const subs = this.subs.get(streamName)
-    subUpdates?.subs.delete(subscriber)
-    subs?.subs.delete(subscriber)
-    if (subUpdates?.subs.size === 0) {
-      this.subUpdates.delete(streamName)
-    }
-    if (subs?.subs.size === 0) {
-      this.subs.delete(streamName)
-    }
-  }
-
-  /**
-   * @param {number} count
-   * @return {Promise<Array<t.Task & { redisClock: string }>>}
-   */
-  async claimTasks (count) {
-    const reclaimedTasks = await this.redis.xAutoClaim(this.workerStreamName, this.workerGroupName, this.consumername, this.taskDebounce, '0', { COUNT: count })
-    // ids to drop from the queue: ghosts redis already deleted from the stream, plus compact
-    // entries whose key doesn't decode. The latter will never become decodable, so leaving them
-    // pending hands them back to us - and to every other worker - on every round, forever.
-    const discard = [...(reclaimedTasks.deletedMessages ?? [])]
-    if (discard.length > 0) log.warn({ deletedMessages: discard }, 'deleting ghost tasks from stream')
-    /**
-     * @type {Array<t.Task & { redisClock: string }>}
-     */
-    const tasks = []
-    for (const m of reclaimedTasks.messages) {
-      if (m == null) {
-        // an entry that was deleted from the stream but is still pending - redis reports the id
-        // in `deletedMessages`, not here, so there is nothing to clean up
-        log.warn('found ghost task in stream')
-      } else if (m.message.compact == null) {
-        // not garbage - this is what a task type added by a newer release looks like to us. Leave
-        // it pending for a worker that understands it; deleting it here would silently drop that
-        // release's work for the length of a rolling upgrade.
-        log.warn({ id: m.id, task: m.message }, 'found unknown task type, leaving it for another worker')
-      } else {
-        try {
-          tasks.push({ type: 'compact', docRef: decodeRoomName(m.message.compact, this.prefix), redisClock: m.id })
-        } catch (err) {
-          log.error({ err, id: m.id, compact: m.message.compact }, 'discarding undecodable task')
-          discard.push(m.id)
-        }
-      }
-    }
-    if (discard.length > 0) {
-      const multi = this.redis.multi()
-      discard.forEach(id => {
-        multi.xAck(this.workerStreamName, this.workerGroupName, id)
-        multi.xDel(this.workerStreamName, id)
-      })
-      // best effort - a failed cleanup just means we discard it again next round
-      multi.exec().catch(err => log.error({ err }, 'error cleaning up tasks'))
-    }
-    return tasks
-  }
-
-  /**
-   * Reset the idle time of the tasks we are still working on, so that neither another worker nor
-   * our own `claimTasks` reclaims them. `JUSTID` keeps the delivery counter intact.
-   *
-   * A min-idle-time of `0` claims regardless of the current owner - so this also steals back a
-   * task that another worker took over while we were computing. That is intentional: compaction
-   * results are idempotent (both workers write the same assets and the row insert is
-   * `ON CONFLICT DO NOTHING`), and whichever `trimMessages` loses the ack is a no-op anyway.
-   *
-   * @param {Array<string>} taskIds
-   * @return {Promise<Array<string>>} the ids that are still pending - a missing id was already
-   * completed or was cancelled by `disableCompaction`.
-   */
-  renewTasks (taskIds) {
-    return this.redis.xClaimJustId(this.workerStreamName, this.workerGroupName, this.consumername, 0, taskIds)
+    this.subscriptions.unsubscribe(docRef, subscriber)
   }
 
   /**
@@ -1105,17 +744,7 @@ export class Stream {
    * @param {string?} taskid
    */
   async trimMessages (docRef, minId, maxAgeMs, taskid) {
-    await this.redis.trimMessages(encodeRoomName(docRef, this.prefix), encodeDocUpdatedKey(docRef.org, this.prefix), sanitizeRedisClock(minId), maxAgeMs, taskid || '', encodeDocUpdatedMember(docRef))
-  }
-
-  /**
-   * Key prefix of every cached response of `docRef`, terminated by its separator so that it cannot
-   * also match a document whose docid merely starts with these characters.
-   *
-   * @param {t.DocRef} docRef
-   */
-  _cachePrefix (docRef) {
-    return `${this.prefix}:cache:${uriEncode(docRef.org)}:${uriEncode(docRef.docid)}:${uriEncode(docRef.branch)}:`
+    await this.redis.trimMessages(keys.encodeDocKey(docRef, this.prefix), keys.encodeDocUpdatedKey(docRef.org, this.prefix), keys.encodeTaskKey(docRef.org, this.prefix), sanitizeRedisClock(minId), maxAgeMs, taskid || '', keys.encodeDocMember(docRef))
   }
 
   /**
@@ -1129,15 +758,15 @@ export class Stream {
     /**
      * @type {Array<string>}
      */
-    const keys = []
-    for await (const batch of this.redis.scanIterator({ MATCH: `${this._cachePrefix(docRef)}*`, COUNT: 1000 })) {
-      keys.push(...batch)
+    const cached = []
+    for await (const batch of this.redis.scanIterator({ MATCH: `${keys.encodeCacheKeyPrefix(docRef, this.prefix)}*`, COUNT: 1000 })) {
+      cached.push(...batch)
     }
-    if (keys.length > 0) {
-      await this.redis.del(keys)
-      log.info({ docRef, count: keys.length }, 'dropped cached responses')
+    if (cached.length > 0) {
+      await this.redis.del(cached)
+      log.info({ docRef, count: cached.length }, 'dropped cached responses')
     }
-    return keys.length
+    return cached.length
   }
 
   /**
@@ -1154,7 +783,7 @@ export class Stream {
    * @return {Promise<Uint8Array | Buffer>}
    */
   async cachedGet (docRef, endpoint, args, computeResult) {
-    const key = `${this._cachePrefix(docRef)}${uriEncode(endpoint)}:${args.map(uriEncode).join(':')}`
+    const key = `${keys.encodeCacheKeyPrefix(docRef, this.prefix)}${keys.uriEncode(endpoint)}:${args.map(keys.uriEncode).join(':')}`
     const cached = await /** @type {Promise<Buffer | null>} */ (this.redis.withTypeMapping({
       [redis.RESP_TYPES.BLOB_STRING]: Buffer
     }).get(key))
@@ -1180,16 +809,5 @@ export class Stream {
 export const createStream = async config => {
   const ystream = new Stream(config)
   await ystream.redis.connect()
-  // Initialize worker stream and consumer group if they don't exist
-  try {
-    await ystream.redis.xGroupCreate(ystream.workerStreamName, ystream.workerGroupName, '0', { MKSTREAM: true })
-  } catch (e) {
-    // BUSYGROUP means the group already exists, which is fine
-    if (/** @type {any} */ (e).message?.includes('BUSYGROUP')) {
-      // ignore
-    } else {
-      throw e
-    }
-  }
   return ystream
 }

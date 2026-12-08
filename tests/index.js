@@ -16,6 +16,7 @@ import * as worker from './worker.tests.js'
 import * as permissions from './permissions.tests.js'
 import * as permissionsEnforcement from './permissionsEnforcement.tests.js'
 import * as logger from './logger.tests.js'
+import * as envConf from './env-conf.tests.js'
 import * as config from './config.tests.js'
 import * as shutdown from './shutdown.tests.js'
 import * as updated from './updated.tests.js'
@@ -26,6 +27,7 @@ import { runTests } from 'lib0/testing'
 
 runTests({
   logger,
+  envConf,
   config,
   permissions,
   permissionsEnforcement,

@@ -105,7 +105,7 @@ export const testMigrateFromTheOldLayout = async _tc => {
   t.assert(await redis.zScore(keys.encodeOrgUpdatedKey(prefix), 'd:4') === (learned + 1) * 1000 + 1, 'stamped after what the earlier run wrote')
 
   // a worker of this release compacts what was migrated
-  const workerHub = await utils.createTestHub({ redis: redisConf, worker: { taskConcurrency: 5 } })
+  const workerHub = await utils.createTestHub({ redis: redisConf, worker: { taskConcurrency: 5, taskDebounce: 1000 } })
   await workerHub.stream.enableCompaction(ref('off'))
   await promise.untilAsync(async () => await workerHub.stream.getPendingTasksSize() === 0 && (await workerHub.stream.getActiveStreams()).length === 0, 30000, 100)
   for (const [docid, content] of [['kept', 'migrated'], ['off', 'off']]) {

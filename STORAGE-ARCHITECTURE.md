@@ -331,7 +331,7 @@ A queue entry is `compact: <docid>:<branch>` (both uri-encoded). A worker reads 
 ### Task Lifecycle
 
 1. **Creation**: When a message arrives for a document with no existing stream, the same script adds a `compact` task to the org's queue. The process that wrote lists the org in the task index with its next flush, at most `redis.orgUpdatedFlushInterval` (1 s) later.
-2. **Debounce**: A task can be claimed once it idled for `redis.taskDebounce` (default: 120 seconds; 10 seconds in the bundled `bin` config), allowing message batching
+2. **Debounce**: A task can be claimed once it idled for `worker.taskDebounce` (default: 120 seconds; 10 seconds in the bundled `bin` config), allowing message batching
 3. **Pick and visit**: A worker picks the due org with the lowest score, claims tasks from its queue (as many as it has free slots), and writes the org's score back: the time at which the oldest task that is still waiting began to wait
 4. **Processing**: The worker compacts the document and persists it to PostgreSQL, renewing its claim meanwhile
 5. **Completion**: Task removed, Redis stream trimmed

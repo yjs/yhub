@@ -1,10 +1,11 @@
-import { parentPort } from 'node:worker_threads'
+import { parentPort, workerData } from 'node:worker_threads'
 import * as Y from '@y/y'
 import * as encoding from 'lib0/encoding'
 import * as delta from 'lib0/delta'
 import { createContentMap, mergeUpdates, computeSyncSteps } from './y-utils.js'
 import { logger } from './logger.js'
 
+logger.level = workerData.logLevel
 const log = logger.child({ module: 'compute-worker' })
 
 if (parentPort == null) {
@@ -59,7 +60,7 @@ const runTask = msg => {
   log.debug({ type: msg.type }, 'new compute task')
   switch (msg.type) {
     case 'mergeUpdates': {
-      const result = mergeUpdates(msg.gc, msg.updates, msg.prune)
+      const result = mergeUpdates(msg.gc, msg.updates, msg.prune, workerData.useYNative)
       port.postMessage(result, [result.buffer])
       break
     }

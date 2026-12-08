@@ -299,9 +299,10 @@ export class Stream {
     this.prefix = config.redis.prefix || 'yhub'
     this.consumername = random.uuidv4()
     /**
-     * After this timeout, a worker will pick up a task and clean up a stream. (default: 120 seconds)
+     * After this timeout, a worker will pick up a task and clean up a stream. Only the worker
+     * reads it: `worker.taskDebounce`. (default: 120 seconds)
      */
-    this.taskDebounce = config.redis.taskDebounce ?? 120000
+    this.taskDebounce = config.worker?.taskDebounce ?? 120000
     /**
      * Minimum lifetime of y* update messages in redis streams. (default: 60 seconds)
      */

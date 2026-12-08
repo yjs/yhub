@@ -1,5 +1,4 @@
 import * as env from 'lib0/environment'
-import * as number from 'lib0/number'
 
 /**
  * Every parameter of the benchmark suite. This is the only file you should need
@@ -18,25 +17,20 @@ const mb = 1024 * 1024
 
 export const config = {
   /**
-   * Where the databases are. Defaults read the same env vars as the rest of the
-   * repo (`.env` is loaded by the `npm start` script), so if `npm test` works,
-   * these work. Override inline to point at a different deployment.
+   * Where the databases are: the `YHUB_REDIS_*`, `YHUB_POSTGRES_*` and `YHUB_S3_*`
+   * variables of the rest of the repo (`.env` is loaded by the `npm start`
+   * script), so if `npm test` works, these work. The parent and the hubs under
+   * test read them from the environment - no credential travels in a child's
+   * argv. Set them to point at a different deployment.
    */
   dbs: {
-    redis: env.getConf('redis') ?? 'redis://localhost:6379',
-    postgres: env.getConf('postgres') ?? 'postgres://postgres:postgres@localhost:5432/postgres',
     /**
      * Redis key prefix. Deliberately distinct from `yhub` (production) and
      * `yhub:testing` (the test suite) so a run cannot collide with either.
      */
     redisPrefix: 'yhub:bench',
     s3: {
-      bucket: env.getConf('S3_YHUB_TEST_BUCKET') ?? 'ydocs-testing',
-      endPoint: env.getConf('S3_ENDPOINT') ?? 'localhost',
-      port: number.parseInt(env.getConf('S3_PORT') ?? '9000'),
-      useSSL: env.getConf('S3_SSL') === 'true',
-      accessKey: env.getConf('S3_ACCESS_KEY') ?? 'yhub-dev-access-key',
-      secretKey: env.getConf('S3_SECRET_KEY') ?? 'yhub-dev-secret-key'
+      bucket: env.getConf('test-s3-bucket') ?? 'ydocs-testing'
     }
   },
 
@@ -290,7 +284,7 @@ export const config = {
     /** where results are written, relative to `benchmarks/` */
     outFile: 'RESULTS.md',
     /**
-     * Y1.7: also re-run Y1.1 and Y1.4 in a second process with `USE_Y_NATIVE=1`,
+     * Y1.7: also re-run Y1.1 and Y1.4 with the merge of yhub's `useYNative`,
      * which routes merging through the native yrs (Rust) binding instead of
      * `@y/y`. Off by default so the reported numbers describe the path yhub
      * actually runs in production. Turn it on to find out whether the native

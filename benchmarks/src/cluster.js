@@ -1,10 +1,12 @@
 import { fork } from 'node:child_process'
 import { createClient } from 'redis'
 import postgres from 'postgres'
-import { Client as S3Client } from 'minio'
+import { paginateListObjectsV2, DeleteObjectsCommand } from '@aws-sdk/client-s3'
+import { S3PersistenceV1 } from '../../src/plugins/s3.js'
 import * as promise from 'lib0/promise'
 import * as keys from '../../src/redis/keys.js'
 import config from './config.js'
+import { redisFromEnv, postgresFromEnv, s3ClientConfFromEnv } from '../../bin/env-conf.js'
 import { sumProcessMetrics } from './metrics.js'
 
 /**
@@ -69,9 +71,12 @@ export class Cluster {
     this.workers = []
     /** @type {Array<number>} */
     this.ports = []
-    this.redis = createClient({ url: config.dbs.redis })
-    this.sql = postgres(config.dbs.postgres, { connect_timeout: 60 })
-    this.s3 = new S3Client(config.dbs.s3)
+    const redis = redisFromEnv()
+    this.redis = createClient({ ...redis.clientOptions, url: /** @type {string} */ (redis.url) })
+    const pg = postgresFromEnv()
+    this.sql = postgres(pg.url, { ...pg.options, connect_timeout: 60 })
+    // the plugin's client, with the defaults the hubs under test use
+    this.s3 = new S3PersistenceV1({ ...config.dbs.s3, client: s3ClientConfFromEnv() }).s3client
   }
 
   /**
@@ -169,12 +174,9 @@ export class Cluster {
     /** @type {Array<string>} */
     const names = []
     for (const kind of ['id:ydoc:v1', 'id:contentmap:v1', 'id:contentids:v1']) {
-      await new Promise((resolve, reject) => {
-        const stream = this.s3.listObjectsV2(config.dbs.s3.bucket, `${kind}/${orgStart}`, true)
-        stream.on('data', /** @param {any} o */ o => o.name && names.push(o.name))
-        stream.on('end', resolve)
-        stream.on('error', reject)
-      })
+      for await (const page of paginateListObjectsV2({ client: this.s3 }, { Bucket: config.dbs.s3.bucket, Prefix: `${kind}/${orgStart}` })) {
+        page.Contents?.forEach(o => o.Key && names.push(o.Key))
+      }
     }
     return names
   }
@@ -184,7 +186,10 @@ export class Cluster {
    */
   async _delBlobs (orgStart) {
     const names = await this._blobs(orgStart)
-    if (names.length > 0) await this.s3.removeObjects(config.dbs.s3.bucket, names)
+    // DeleteObjects takes at most 1000 keys
+    for (let i = 0; i < names.length; i += 1000) {
+      await this.s3.send(new DeleteObjectsCommand({ Bucket: config.dbs.s3.bucket, Delete: { Objects: names.slice(i, i + 1000).map(Key => ({ Key })) } }))
+    }
   }
 
   /**

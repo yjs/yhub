@@ -39,15 +39,13 @@ export const testShutdownOnSigterm = async tc => {
     env: {
       ...process.env,
       PORT: shutdownPort.toString(),
-      POSTGRES: env.ensureConf('postgres-testing'),
-      S3_YHUB_BUCKET: env.ensureConf('S3_YHUB_TEST_BUCKET'),
-      REDIS: utils.redisUrl,
-      REDIS_MODE: utils.mode,
-      REDIS_SENTINEL_NAME: utils.sentinelName,
+      YHUB_POSTGRES_URL: utils.postgresUrl,
+      YHUB_S3_BUCKET: env.ensureConf('test-s3-bucket'),
+      ...utils.redisEnv,
       // its own prefix - its worker must not claim the tasks of the shared test hub
-      REDIS_PREFIX: 'yhub:testing:shutdown',
-      SHUTDOWN_DRAIN_MS: '5000',
-      LOG_LEVEL: 'warn'
+      YHUB_REDIS_PREFIX: 'yhub:testing:shutdown',
+      YHUB_SHUTDOWN_DRAIN_MS: '5000',
+      YHUB_LOG_LEVEL: 'warn'
     },
     stdio: 'inherit'
   })
@@ -84,11 +82,12 @@ const startAgainstRefusal = async refusal => {
     env: {
       ...process.env,
       PORT: shutdownPort.toString(),
-      POSTGRES: env.ensureConf('postgres-testing'),
-      S3_YHUB_BUCKET: env.ensureConf('S3_YHUB_TEST_BUCKET'),
-      REDIS: `redis://127.0.0.1:${/** @type {net.AddressInfo} */ (server.address()).port}`,
-      REDIS_MODE: 'standalone',
-      REDIS_PREFIX: 'yhub:testing:shutdown'
+      YHUB_POSTGRES_URL: utils.postgresUrl,
+      YHUB_S3_BUCKET: env.ensureConf('test-s3-bucket'),
+      YHUB_REDIS_URL: `redis://127.0.0.1:${/** @type {net.AddressInfo} */ (server.address()).port}`,
+      YHUB_REDIS_PORT: '',
+      YHUB_REDIS_MODE: 'standalone',
+      YHUB_REDIS_PREFIX: 'yhub:testing:shutdown'
     },
     stdio: ['ignore', 'pipe', 'ignore']
   })
@@ -126,8 +125,8 @@ export const testExitsWithoutResp3 = async _tc => {
 export const testExitsOnRefusedCredentials = async _tc => {
   const missing = await startAgainstRefusal('NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time')
   t.assert(missing.exitCode === 1)
-  t.assert(missing.output.includes('redis asks for a password and redis.url has none') && !missing.output.includes('RESP3'))
+  t.assert(missing.output.includes('redis asks for a password and yhub has none') && !missing.output.includes('RESP3'))
   const wrong = await startAgainstRefusal('WRONGPASS invalid username-password pair or user is disabled.')
   t.assert(wrong.exitCode === 1)
-  t.assert(wrong.output.includes('redis refused the user or the password of redis.url'))
+  t.assert(wrong.output.includes('redis refused the user or the password yhub gave it'))
 }

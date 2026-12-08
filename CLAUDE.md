@@ -36,8 +36,8 @@ databases and test suites at the same time without sharing anything. Anything yo
 
 ### Testing
 `npm test` provisions the dev environment first (via the `pretest` hook), so no manual setup is
-needed. Tests run against `POSTGRES_TESTING` and `S3_YHUB_TEST_BUCKET` on ports derived from
-`TEST_PORT`, so they never touch your dev data.
+needed. Tests run against the database `TEST_POSTGRES_DATABASE` and the bucket `TEST_S3_BUCKET`,
+with servers on ports derived from `TEST_PORT`, so they never touch your dev data.
 
 The tables must already exist. `npm run dev:up` (which `pretest` calls) runs `bin/init-db.js`,
 so a release that adds a table is picked up automatically on the next run. Nothing creates them
@@ -71,7 +71,7 @@ Tests use `lib0/testing` (not Jest/Mocha). The test runner is `tests/index.js` w
 npm run debug:test     # Tests with --inspect-brk
 ```
 
-Environment variables needed for tests: `REDIS`, `POSTGRES`, `S3_ENDPOINT`, `S3_PORT`, `S3_SSL`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_YHUB_TEST_BUCKET`. See `.env.template`.
+Environment variables needed for tests: the `YHUB_REDIS_*`, `YHUB_POSTGRES_*` and `YHUB_S3_*` connections, `TEST_POSTGRES_DATABASE`, `TEST_S3_BUCKET`, and for the cluster and sentinel runs `TEST_REDIS_CLUSTER_PORT_0` / `TEST_REDIS_SENTINEL_PORT_2` (the node passwords are the fixtures of `compose.yaml`). `npm run dev:up` writes all of them. See `.env.template`.
 
 **When writing or running tests, use the `lib0-testing` skill** for guidance on the `lib0/testing` and `lib0/prng` APIs, test structure, fuzz/property-based testing patterns, and runner setup.
 
@@ -94,13 +94,46 @@ Environment variables needed for tests: `REDIS`, `POSTGRES`, `S3_ENDPOINT`, `S3_
 - **Permissions** (`src/permissions.js`, exported as `@y/hub/permissions`) — typed permission objects per scope (document/branch/org/global), positional CRUD masks, normalization, the union/intersect merge algebra, and the containment check `hasPermissions(granted, required)`; its throwing REST form `checkPermissions` (in `src/api.js`, exported from `@y/hub`) gates every rest handler. Design docs in `proposals/permissions.md` + `proposals/naming.md`.
 - **Auth plugin** (`src/auth.js`) — the plugin is a subclass of the exported class `AuthPlugin`, configured as top-level `conf.auth` (required with `server`) and instantiated at startup as `yhub.auth`. Its methods: `authenticate`, `get{Global,Org,Branch,Document}Permissions`, `filterAuthorized{Orgs,Branches,Documents}`. The defaults: `authenticate` answers anonymous, the getters throw `methodUnimplemented` (a route of that scope is a 500), the filters ask their getter. The getters other than global take a list and answer `{ resource, permissions }` per resource, in order. `createAuthPlugin(def, { timeout })` builds the subclass, defining a method only for each def member (which receives `yhub` first); those methods check the length and every resource, normalize the permissions, and bound every call by the timeout (503 / ws 1013). `createAuthPlugin` is the preferred way, and our own code (bin, benchmarks, tests, doc examples) only uses it; a hand-written subclass is a documented alternative, called as written, with no guards (only `testAuthPluginSubclass` exercises it). yhub's own gates and custom endpoints call `yhub.auth` directly.
 - **Compute Pool** (`src/compute.js`, `src/compute-worker.js`) — Worker thread pool for CPU-intensive Yjs operations (merging updates, garbage collection, changesets).
-- **Plugins** (`src/plugins/`) — Pluggable storage backends. Currently only `s3.js` (S3PersistenceV1).
+- **Plugins** (`src/plugins/`) — Pluggable storage backends. Currently only `s3.js` (S3PersistenceV1, on `@aws-sdk/client-s3`; its `client` option is the SDK's `S3ClientConfig`, `bin/env-conf.js` `s3ClientConfFromEnv` maps the `YHUB_S3_*` env vars to it).
 
 ### Key entry points
 - `src/index.js` — Main module. Exports `YHub` class and `createYHub()` factory.
 - `src/types.js` — Type definitions and schema validators using `lib0/schema`.
 - `src/protocol.js` — Binary WebSocket protocol encoding/decoding.
 - `bin/yhub.js` — CLI entry point that starts both server and worker.
+
+### Configuration
+yhub's own entry points (`bin/`) read environment variables (or the equivalent `--kebab-case` cli
+parameters); the library itself takes a config object and reads none. `.env.template` is the
+reference that lists every variable - a new variable goes in there, and the docs link to it instead
+of listing variables.
+
+- **Named by subsystem.** `YHUB_*` for what server and worker share (connections, logging,
+  shutdown), `YHUB_SERVER_*` for the server only, `YHUB_SERVER_WS_*` for its websocket messages
+  only, `YHUB_WORKER_*` for the worker only. Exceptions: `PORT` (set by PaaS platforms; a Service
+  named `yhub-server` would make Kubernetes set `YHUB_SERVER_PORT`) and `UWS_HTTP_MAX_HEADERS_SIZE`
+  (read by uWebSockets.js). Dev and test tooling uses `DEV_*` / `TEST_*`, never `YHUB_*`.
+- **A connection is a url plus parts**, read only through `connectionFromEnv` in `bin/env-conf.js`:
+  `YHUB_<NAME>_URL` (`_ENDPOINT` for S3, which the SDK calls that) and/or `_HOST`, `_PORT`,
+  `_USERNAME`, `_PASSWORD`. The url is the base, a part fills in what it leaves out, and a part that
+  disagrees with it throws - neither silently wins. The docs recommend the url alone, with host,
+  port and credentials; `_PORT` fills in a url without a port (how the dev `.env` writes each port
+  once); the other parts are the alternative to a url. A new database gets an adapter next to
+  `redisFromEnv` / `postgresFromEnv` / `s3ClientConfFromEnv`.
+- **Credentials never stay in a url, nor in a property.** The helper strips them from the url (so
+  the url may be logged) and the adapters hand them to the client only in a function: node-redis
+  `credentialsProvider`, postgres.js `password: () => ...`, the S3 SDK's `credentials` provider.
+  No error message contains a password or a whole url.
+- **Never name a variable `YHUB_PORT*`, `*_SERVICE_HOST`, `*_SERVICE_PORT*` or `*_PORT_<n>_TCP*`**:
+  Kubernetes sets those for every Service of a namespace. A `*_PORT` is only read with `parsePort`,
+  which rejects a `tcp://...` value with the hint `enableServiceLinks: false`.
+- **`src/` reads no environment variable.** The library takes everything from the config object of
+  `createYHub(conf)` (the log level: the exported `logger.level`, which the compute threads take
+  over when they start). `bin/` - and tests and benchmarks - read the environment through
+  `bin/env-conf.js` and build the config. `testLibraryReadsNoEnv` enforces it. What third-party
+  code reads itself (uWebSockets.js, the AWS SDK, postgres.js) is listed in `.env.template`.
+- yhub ignores a renamed variable. Put the old name into `renamedEnv` in `scripts/dev-env.js`, so
+  that `npm run dev:up` renames it in existing `.env` files.
 
 ### Code Style
 - **Minimalistic and correctness-focused.** Keep code short, direct, and free of unnecessary abstractions. Don't add defensive code, extra error handling, or validation beyond what is needed. Prefer simple, correct implementations over clever or verbose ones.

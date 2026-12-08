@@ -137,7 +137,7 @@ export const testCleanupListsEveryPrimary = async _tc => {
   t.compare(object.keys(await redis.hGetAll(hub.stream.cleanupKey)).sort(), nodes.map(node => node.id).sort(), 'one cursor per primary')
   // a worker visits them: the task that does not decode is discarded, the empty queue deleted
   // and the org unlisted
-  const worker = await utils.createTestHub({ redis: redisConf, worker: { taskConcurrency: 5 } })
+  const worker = await utils.createTestHub({ redis: redisConf, worker: { taskConcurrency: 5, taskDebounce: 1000 } })
   await promise.untilAsync(async () => await redis.zCard(hub.stream.nextTaskKey) === 0 && await worker.stream.getPendingTasksSize() === 0, 30000, 100)
   for (const org of orgs) t.assert(await redis.exists(keys.encodeTaskKey(org, prefix)) === 0)
   await promise.all([hub.destroy(), worker.destroy()])

@@ -1,6 +1,4 @@
-import { fork } from 'node:child_process'
 import * as Y from '@y/y'
-import * as promise from 'lib0/promise'
 import { mergeUpdates } from '../../../src/y-utils.js'
 import { createComputePool } from '../../../src/compute.js'
 import { encodeAwarenessMessage } from '../../../src/protocol.js'
@@ -31,9 +29,11 @@ const MB = 1024 * 1024
  * update means the whole document is decoded and re-encoded, and k=100 costs
  * about the same as k=1 because the pending updates are tiny beside it.
  *
- * Exported so Y1.7 can re-run it in a process with the native merge enabled.
+ * Y1.7 runs it again with `native`: the native yrs merge (the config's `useYNative`).
+ *
+ * @param {boolean} [native]
  */
-export const runY11 = () => {
+const runY11 = (native = false) => {
   /** @type {Array<{[k: string]: number|string}>} */
   const rows = []
   for (const targetBytes of config.scale.primitiveDocSizes) {
@@ -41,7 +41,7 @@ export const runY11 = () => {
     for (const k of config.scale.pendingUpdates) {
       const pending = makeCellUpdates(k)
       const updates = [gcUpdate, ...pending]
-      const time = timeIt(() => mergeUpdates(false, updates))
+      const time = timeIt(() => mergeUpdates(false, updates, undefined, native))
       rows.push({
         S: sizeLabel(targetBytes),
         k,
@@ -55,18 +55,21 @@ export const runY11 = () => {
 
 /**
  * Y1.4 — document merge: build a real `Y.Doc` from a size-S update and
- * re-encode it. This is the core of compaction (`src/y-utils.js:35-44` takes
+ * re-encode it. This is the core of compaction (`src/y-utils.js:32-41` takes
  * this path whenever gc is required), and it yields the **`Y.Doc` expansion
  * factor**: heap bytes per serialized byte. That factor sizes workers, and the
  * same number applies in a browser, so it also says what a 40 MB document costs
  * a customer's client.
+ *
+ * @param {boolean} [native] - with `native`, the merge runs on the native yrs binding (Y1.7); the
+ * `Y.Doc` it measures is the `@y/y` one either way
  */
-export const runY14 = () => {
+const runY14 = (native = false) => {
   /** @type {Array<{[k: string]: number|string}>} */
   const rows = []
   for (const targetBytes of config.scale.primitiveDocSizes) {
     const { gcUpdate } = getFixture({ targetBytes })
-    const time = timeIt(() => mergeUpdates(true, [gcUpdate, ...makeCellUpdates(2)]))
+    const time = timeIt(() => mergeUpdates(true, [gcUpdate, ...makeCellUpdates(2)], undefined, native))
     const { result, heapMB, externalMB, totalMB } = measureRetainedHeap(() => {
       const doc = new Y.Doc()
       Y.applyUpdate(doc, gcUpdate)
@@ -85,22 +88,6 @@ export const runY14 = () => {
   }
   return rows
 }
-
-/**
- * Run Y1.1 and Y1.4 again in a child process with the native yrs merge enabled.
- * `src/y-utils.js:6` reads the flag once at module load, so the comparison
- * cannot be made inside one process.
- */
-const runNative = () => promise.create((resolve, reject) => {
-  const child = fork(new URL('../proc/y-native.js', import.meta.url).pathname, [], {
-    env: { ...process.env, USE_Y_NATIVE: '1' },
-    execArgv: ['--expose-gc', '--max-old-space-size=8192'],
-    stdio: ['ignore', 'inherit', 'inherit', 'ipc']
-  })
-  child.on('message', /** @param {any} m */ m => { child.kill(); resolve(m) })
-  child.on('error', reject)
-  child.on('exit', code => code !== 0 && reject(new Error(`y-native child exited with ${code}`)))
-})
 
 export default {
   id: 'y1',
@@ -211,17 +198,16 @@ export default {
     },
     {
       id: 'Y1.7',
-      name: 'Y1.1 and Y1.4 with USE_Y_NATIVE=1',
+      name: 'Y1.1 and Y1.4 with useYNative',
       /** @param {{ report: import('../report.js').Reporter }} ctx */
       run: async ({ report }) => {
         if (!config.run.useYNative) {
-          report.note('**Not run.** Everything else in this report measures the `@y/y` merge path, which is what yhub runs by default. Set `run.useYNative: true` in `src/config.js` to additionally re-run Y1.1 and Y1.4 in a process with `USE_Y_NATIVE=1`, which routes merging through the native yrs (Rust) binding (`@y-crdt/yn`, `src/y-utils.js:29`). That path exists specifically to be benchmarked against this hot loop and nothing else in the repo exercises it — if it is substantially faster it changes the scaling advice, since merging is the expensive primitive behind both sync and compaction.')
+          report.note('**Not run.** Everything else in this report measures the `@y/y` merge path, which is what yhub runs by default. Set `run.useYNative: true` in `src/config.js` to additionally re-run Y1.1 and Y1.4 with the merge yhub runs with `useYNative` (env `YHUB_USE_Y_NATIVE`), which routes merging through the native yrs (Rust) binding (`@y-crdt/yn`, `src/y-utils.js:26`). That path exists specifically to be benchmarked against this hot loop and nothing else in the repo exercises it — if it is substantially faster it changes the scaling advice, since merging is the expensive primitive behind both sync and compaction.')
           return
         }
-        const native = await runNative()
-        native.y11.forEach(/** @param {any} r */ r => report.row({ bench: 'Y1.1', ...r }))
-        native.y14.forEach(/** @param {any} r */ r => report.row({ bench: 'Y1.4', ...r }))
-        report.note('The native yrs merge path (`@y-crdt/yn`, enabled by `USE_Y_NATIVE=1`) exists specifically to benchmark this hot path and nothing else exercises it. Compare against Y1.1 and Y1.4 above; a large gap changes the scaling advice.')
+        runY11(true).forEach(r => report.row({ bench: 'Y1.1', ...r }))
+        runY14(true).forEach(r => report.row({ bench: 'Y1.4', ...r }))
+        report.note('The native yrs merge path (`@y-crdt/yn`, enabled by `useYNative`) exists specifically to benchmark this hot path and nothing else exercises it. Compare against Y1.1 and Y1.4 above; a large gap changes the scaling advice.')
       }
     }
   ]

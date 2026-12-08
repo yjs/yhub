@@ -28,10 +28,11 @@ export const redisUrls = config => array.isArray(config.redis.url) ? config.redi
  * The options of every connection yhub opens: the user's `redis.clientOptions`, the url, RESP3,
  * and the socket defaults (connect timeout, reconnects) under the user's `redis.socket`.
  *
- * The handshake is `HELLO 3` with the credentials of the url. A server that refuses it hands
- * its error to the reconnect strategy, and yhub exits, because trying again cannot help:
- * - `NOAUTH`, `WRONGPASS`: redis asks for a password that the url does not have, or refuses the
- *   one it has.
+ * The handshake is `HELLO 3` with the credentials of the url or of `clientOptions`. A server that
+ * refuses it hands its error to the reconnect strategy, and yhub exits, because trying again
+ * cannot help:
+ * - `NOAUTH`, `WRONGPASS`: redis asks for a password that yhub does not have, or refuses the one
+ *   it has.
  * - `NOPROTO`, or `HELLO` is unknown: the server, or a proxy in front of it, does not speak
  *   RESP3, which yhub requires.
  *
@@ -57,7 +58,7 @@ export const clientOptions = (config, keepTrying = () => false) => {
       reconnectStrategy: (retries, cause) => {
         if (cause instanceof redis.ErrorReply) {
           if (/^(NOAUTH|WRONGPASS)\b/.test(cause.message)) {
-            log.fatal({ err: cause }, cause.message.startsWith('NOAUTH') ? 'redis asks for a password and redis.url has none, closing yhub' : 'redis refused the user or the password of redis.url, closing yhub')
+            log.fatal({ err: cause }, cause.message.startsWith('NOAUTH') ? 'redis asks for a password and yhub has none, closing yhub' : 'redis refused the user or the password yhub gave it, closing yhub')
             process.exit(1)
           }
           if (/^NOPROTO\b|unknown command\W+hello/i.test(cause.message)) {

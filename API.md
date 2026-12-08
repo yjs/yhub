@@ -402,7 +402,7 @@ document with the changes highlighted, but the change alone, as `observeDeep` wo
 
 Which documents of an org changed, and when — the trigger for anything that reacts to edits
 (automations, agents, search indexers, a "recently edited" list). Everything else yhub emits is
-tied to compaction and therefore up to `redis.taskDebounce` late; this listing sees a write the
+tied to compaction and therefore up to `worker.taskDebounce` late; this listing sees a write the
 moment it is appended, on every write path (websocket, `PATCH /ydoc`, agents), once for the whole
 fleet, and for documents nobody has open.
 
@@ -517,7 +517,7 @@ listing ends before the current millisecond) is not missed. So a page that lists
 whenever its `t` goes up — it may be listed more than once, and the cursor never moves past an
 org without listing it (but see **Keep up**). A process that crashes before reporting
 its batch delays it: the worker reports a document's last change before it trims the document's
-stream, so the org is listed once the document is compacted (about `redis.taskDebounce` later).
+stream, so the org is listed once the document is compacted (about `worker.taskDebounce` later).
 The one exception is a document whose compaction is disabled (`yhub.stream.disableCompaction`), never
 compacted: if its batch was lost, the org is listed again with its next change.
 
@@ -1275,9 +1275,9 @@ default list. To allow every request header, write `allowHeaders: ['*', 'Authori
 the Fetch wildcard never covers `Authorization`, so a bare `['*']` is refused at startup, and
 credentialed configs must enumerate their headers (browsers read `*` literally then).
 
-`CORS_ORIGIN` sets `origin` for the packaged CLI and docker image (comma-separated for an
-allowlist). While it is unset, `server.cors` stays unset — same-origin pages and non-browser
-clients only; `CORS_ORIGIN='*'` opens the api to every origin and logs a warning.
+`YHUB_SERVER_CORS_ORIGIN` sets `origin` for the packaged CLI and docker image (comma-separated for
+an allowlist). While it is unset, `server.cors` stays unset — same-origin pages and non-browser
+clients only; `YHUB_SERVER_CORS_ORIGIN='*'` opens the api to every origin and logs a warning.
 
 #### Per-endpoint overrides
 
@@ -1391,6 +1391,11 @@ import { createYHub } from '@y/hub'
 const yhub = await createYHub(config)
 ```
 
+`createYHub` reads no environment variable: everything comes from `config`. Only the bin scripts
+read the environment ([`.env.template`](.env.template)). The log level is that of the exported
+`logger` (pino, default `info`): `import { logger } from '@y/hub'; logger.level = 'debug'`. The
+compute threads take over the level it has when they start.
+
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `redis.url` | `string \| string[]` | yes | Redis connection URL. Redis 7.0 or later, or Valkey 7.2 or later, speaking RESP3. What it names depends on `redis.mode`. Its user, password and database are those of the Redis nodes in every mode. With `mode: 'cluster'` and `mode: 'sentinel'` it may be an array of urls: the nodes, or the sentinels, that YHub asks one after the other until one answers, so a process starts while some of them are unreachable. The user, the password, the database and `rediss:` are then those of the first url |
@@ -1398,7 +1403,6 @@ const yhub = await createYHub(config)
 | `redis.sentinelName` | `string` | with `mode: 'sentinel'` | The name of the master in the sentinels' configuration (`sentinel monitor <name> ...`) |
 | `redis.sentinelOptions` | `object` | no | With `mode: 'sentinel'`: additional options passed to node-redis's `createSentinel` — further sentinels to ask first (`sentinelRootNodes`), the sentinels' own credentials (`sentinelClientOptions`), `nodeAddressMap`, `scanInterval`. YHub pings every sentinel connection once a second and drops one that was silent for 3 seconds (`sentinelClientOptions.pingInterval` and `sentinelClientOptions.socket.socketTimeout`; change them together, see [DEPLOYMENT.md](./DEPLOYMENT.md#redis-sentinel)). `replicaPoolSize` is not fully supported: it makes the client read from replicas, which can be behind the master, and YHub logs a warning when it is set (the known issues are listed there too) |
 | `redis.prefix` | `string` | yes | Key prefix for all Redis entries (use a unique value per environment). Must not contain `{` |
-| `redis.taskDebounce` | `number` | no | Milliseconds before a worker picks up a compaction task. Also the lease timeout: a task held by a crashed worker is claimed by another one within twice this time — a worker renews the lease of the tasks it is running, so this does not have to exceed the compaction time. Default: 120 000 |
 | `redis.minMessageLifetime` | `number` | no | Minimum time in ms that update messages are kept in Redis streams before compaction. A server needs at least 20 000: it holds every gap of its Redis pub/sub connection against this lifetime, and a reconnect alone counts as a gap of up to 10 seconds (two of its 5-second pings). With less, every reconnect closes the server's sockets with `1013`. Default: 60 000 |
 | `redis.cacheTtl` | `number` | no | TTL in seconds for cached API responses. Default: 5 |
 | `redis.orgUpdatedFlushInterval` | `number` | no | Milliseconds between the writes of the orgs a process changed to the [updated orgs](#updated-orgs) index — each process collects them in memory and writes them in one request. A longer interval moves a busy org less often, so a lagging consumer reaches it sooner, but lists a change up to one interval later. Default: 1000 |
@@ -1413,6 +1417,7 @@ const yhub = await createYHub(config)
 | `computePool.maxQueue` | `number` | no | Tasks that may wait for a free thread. A queued task holds its documents in memory, so an unbounded queue grows with the load. A task beyond the limit is rejected with an error whose `code` is `'COMPUTE_QUEUE_FULL'`: rest requests answer `503` with `code: 'compute-queue-full'`, and a websocket's initial sync closes with `1013`. Both are transient, so clients retry. A compaction task rejected this way is retried by the worker later. Default: unlimited |
 | `computePool.taskTimeout` | `number` | no | Milliseconds a task may run, and may wait for a thread. A running task that exceeds it has its thread killed (compute can't be cancelled cooperatively), which rejects the task so its caller can retry. A task still waiting for a thread after this long is rejected too. Default: 1 800 000 (30 minutes) |
 | `computePool.resourceLimits` | `object` | no | Node's [`resourceLimits`](https://nodejs.org/api/worker_threads.html#new-workerfilename-options) of each thread: `maxOldGenerationSizeMb`, `maxYoungGenerationSizeMb`, `codeRangeSizeMb`, `stackSizeMb`. A thread that exceeds them dies, which rejects its task, and the pool replaces it. Without them, each thread may grow to the main thread's heap limit, so a few large merges at once can push the process past the memory of its container, and the OOM killer ends the whole process. `maxOldGenerationSizeMb` has no effect when the process runs with `--max-old-space-size` or `--max-heap-size`, including through `NODE_OPTIONS`: V8 applies these flags to every thread, the compute threads included, and yhub logs a warning at startup. Default: none (Node's defaults) |
+| `useYNative` | `boolean` | no | Experimental: merge updates with the native yrs binding (`@y-crdt/yn`) instead of `@y/y`, in the compute threads and on the server. Prunes always run on `@y/y`. See the [README](README.md#experimental-native-merge-via-yrs-y-crdtyn). Default: `false` |
 | `server` | `object \| null` | no | HTTP/WebSocket server config. Set to `null` to run without a server (worker/script mode). |
 | `server.port` | `number` | yes* | Port to listen on |
 | `server.api` | `ApiSpec[]` | no | Custom rest endpoints served under `/{apiPrefix}/{name}/{version}/...`, next to the built-in ones. See [Custom API endpoints](#custom-api-endpoints). |
@@ -1429,6 +1434,7 @@ const yhub = await createYHub(config)
 | `server.cors.maxAge` | `number` | no | `Access-Control-Max-Age` in seconds (a non-negative integer; browsers cap it, e.g. Chrome at `7200`). Default: `3600` |
 | `worker` | `object \| null` | no | Background compaction worker config. Set to `null` to disable. |
 | `worker.taskConcurrency` | `number` | yes* | Maximum number of compaction tasks to process in parallel |
+| `worker.taskDebounce` | `number` | no | Milliseconds before a worker picks up a compaction task. Also the lease timeout: a task held by a crashed worker is claimed by another one within twice this time — a worker renews the lease of the tasks it is running, so this does not have to exceed the compaction time. Default: 120 000 |
 | `worker.taskTimeout` | `number` | no | Milliseconds a compaction task may run. A task that exceeds it — stuck where it can't be killed, such as on a wedged S3 or PostgreSQL socket — is abandoned: the worker stops renewing its lease, so another worker reclaims the document instead of it staying leased forever. Its compute calls are bounded by `computePool.taskTimeout` on their own. Default: 1 800 000 (30 minutes) |
 | `worker.events.docUpdate` | `function` | no | Called with the merged document, just before it is persisted. See [Worker events](#worker-events). |
 | `worker.events.taskStart` | `function` | no | Called when a compaction task starts. See [Worker events](#worker-events). |
@@ -1508,7 +1514,7 @@ its own bookkeeping and does not expose them here.
 The callbacks are invoked synchronously and their return value is ignored, so an `async` callback
 is not awaited and its rejection surfaces as an unhandled rejection. A callback that throws
 *synchronously* propagates into the task: from `docUpdate` that aborts the compaction before the
-document is stored, leaving the task to be retried after `redis.taskDebounce`. Keep them cheap and
+document is stored, leaving the task to be retried after `worker.taskDebounce`. Keep them cheap and
 handle your own errors.
 
 ```js
@@ -1548,15 +1554,15 @@ yhub.destroy(opts?: { drainMs?: number }): Promise<void>
    up to 10 seconds to be answered, so the departures of the closing connections still reach
    redis. Then the redis connections are dropped, so a redis that stopped answering can't hold
    the shutdown. A task still running at this point fails, and another worker claims it within
-   twice `redis.taskDebounce`.
+   twice `worker.taskDebounce`.
 
 `4503` is transient: clients reconnect, and land on another instance behind the load balancer.
 Idempotent: later calls return the first call's promise, whatever their `drainMs`.
 
 `bin/server.js`, `bin/worker.js` and `bin/yhub.js` call it on `SIGTERM` and `SIGINT` with
-`drainMs` from `SHUTDOWN_DRAIN_MS` (default 15 000 — an upper bound: the shutdown is over as soon
-as the running compactions are). Pressing Ctrl-C a second time kills the process at once. Wire it
-the same way when you embed y/hub:
+`drainMs` from `YHUB_SHUTDOWN_DRAIN_MS` (default 15 000 — an upper bound: the shutdown is over as
+soon as the running compactions are). Pressing Ctrl-C a second time kills the process at once. Wire
+it the same way when you embed y/hub:
 
 ```js
 const yhub = await createYHub(config)
@@ -1801,11 +1807,11 @@ version was recorded, duplicates left by a crashed or concurrent compaction, or 
 ever referenced — are not searched for and deleted; expiring them is the operator's job, e.g. via
 bucket lifecycle rules. Best-effort caveats apply here too: a deferred deletion is dropped if the
 process exits within its grace window (`deleteDelay`, 10 seconds by default, and not worth
-lowering — it is what lets an in-flight reader finish). A deletion that fails with a transient error (a
-dropped connection, a momentary timeout, `503`/`429`) is retried once, after `retryDelay` ms;
-anything else, and a retry that fails again, is logged and dropped. With
-`deleteVersions: false` nothing is erased at all: deletes leave markers, and cleanup — or
-restoration of the raw bytes — is the operator's job.
+lowering — it is what lets an in-flight reader finish). A deletion that fails with a transient error
+(a dropped connection, a timeout, `5xx`, throttling) is retried by the AWS SDK
+(`client.maxAttempts`, 3 attempts by default); anything else, and a deletion whose retries fail too,
+is logged and dropped. With `deleteVersions: false` nothing is erased at all: deletes leave markers,
+and cleanup — or restoration of the raw bytes — is the operator's job.
 
 **Writes after a deletion** are not rejected at the Redis layer: a client that has not noticed yet can
 still push updates onto the stream. They are never persisted for a hard-deleted document, and are trimmed

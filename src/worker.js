@@ -203,7 +203,7 @@ export const renewLeases = async (yhub, ctx, taskTimeout) => {
         // the compute pool kills a compute call that overruns its own taskTimeout. Getting here
         // means the task is stuck where we can't kill it - waiting for a wedged s3 or postgres
         // socket - or spent the time across several compute calls, so all we can do is let go:
-        // stop renewing, and the document is claimed by another worker after redis.taskDebounce.
+        // stop renewing, and the document is claimed by another worker after worker.taskDebounce.
         log.error({ docRef: task.docRef, taskDurationMs: now - started }, 'task exceeded worker.taskTimeout, abandoning it')
         inflight.delete(key)
       } else {

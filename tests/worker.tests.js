@@ -24,8 +24,8 @@ const clearPrefix = prefix => utils.deleteKeys(`${prefix}:*`)
  */
 const createWorkerHub = ({ taskDebounce, taskTimeout, taskStart, taskComplete }, prefix) =>
   utils.createTestHub({
-    redis: object.assign({}, utils.yhub.conf.redis, { prefix, taskDebounce, minMessageLifetime: 100 }),
-    worker: { taskConcurrency: 10, taskTimeout, events: { taskStart, taskComplete } }
+    redis: object.assign({}, utils.yhub.conf.redis, { prefix, minMessageLifetime: 100 }),
+    worker: { taskConcurrency: 10, taskDebounce, taskTimeout, events: { taskStart, taskComplete } }
   })
 
 /**
@@ -60,7 +60,7 @@ const waitDrained = hub => promise.untilAsync(async () => {
 }, 30000, 100)
 
 /**
- * A compaction that runs much longer than `redis.taskDebounce` must keep its lease: it may
+ * A compaction that runs much longer than `worker.taskDebounce` must keep its lease: it may
  * neither be handed back to its own worker nor picked up by another one. And while it runs, the
  * worker must keep claiming and completing tasks for other documents.
  *

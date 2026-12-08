@@ -1,20 +1,12 @@
-import * as env from 'lib0/environment'
 import * as Y from '@y/y'
 import { applyUpdates } from '@y-crdt/yn'
-import { logger } from './logger.js'
-
-const useYNative = ['true', '1'].includes(env.getConf('use-y-native') ?? '')
-
-if (useYNative) {
-  logger.warn('using experimental y-native')
-}
 
 /**
  * Merge a set of v1-encoded updates into a single v1 update.
  *
  * When `gc` is `true`, deleted content is garbage-collected; when `false` it is
- * retained. With the `use-y-native` conf set, the merge is delegated to the
- * native yrs (Rust) binding (`@y-crdt/yn`); otherwise it runs on `@y/y`.
+ * retained. With `native` (the config's experimental `useYNative`), the merge is delegated to
+ * the native yrs (Rust) binding (`@y-crdt/yn`); otherwise it runs on `@y/y`.
  *
  * When `prune` (a serialized `IdSet`) is provided, the referenced content is
  * garbage-collected after merging. This forces the `@y/y` path (the native
@@ -23,14 +15,15 @@ if (useYNative) {
  * @param {boolean} gc
  * @param {Array<Uint8Array<ArrayBuffer>>} updates
  * @param {Uint8Array<ArrayBuffer>} [prune]
+ * @param {boolean} [native]
  * @returns {Uint8Array<ArrayBuffer>}
  */
-export const mergeUpdates = (gc, updates, prune) => {
+export const mergeUpdates = (gc, updates, prune, native = false) => {
   // a single update is already merged unless it needs to be garbage-collected
   if (updates.length === 1 && !gc && prune == null) {
     return updates[0]
   }
-  if (useYNative && prune == null) {
+  if (native && prune == null) {
     return /** @type {Uint8Array<ArrayBuffer>} */ (applyUpdates(gc, updates))
   }
   if (!gc && prune == null) {

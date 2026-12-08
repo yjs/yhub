@@ -637,17 +637,14 @@ const redisShared = {
   /**
    * Where yhub connects first. What it names depends on `mode`: the node, nodes of the cluster,
    * or sentinels. Its user, password and database are those of the redis nodes in every mode,
-   * and `rediss:` turns on TLS for every connection.
+   * and `rediss:` turns on TLS for every connection. The credentials may also come from
+   * `clientOptions` - as a `credentialsProvider`, they stay out of the url and out of the config.
    */
   url: s.$string,
   /**
    * Prepended to every redis key. Must not contain `{`: the keys carry a redis cluster hash tag.
    */
   prefix: s.$string,
-  /**
-   * After this timeout, a worker will pick up a task and clean up a stream. (default: 120 seconds)
-   */
-  taskDebounce: s.$number.optional,
   /**
    * Minimum lifetime of y* update messages in redis streams. A server needs at least 20
    * seconds: it holds every gap of its pub/sub connection against this lifetime, and a
@@ -732,14 +729,24 @@ export const $redisConfig = s.$union(
 
 export const $config = s.$object({
   redis: $redisConfig,
+  /**
+   * postgres://username:password@host:port/database. The credentials may also come from
+   * `postgresOptions` - as a `password` function, they stay out of the url and out of the config.
+   */
   postgres: s.$string,
   /**
    * Options passed to the postgres.js client, spread over yhub's `{ connect_timeout: 60 }` - e.g.
-   * `{ max: 20, idle_timeout: 60, connection: { statement_timeout: 30000 } }`. See API.md.
+   * `{ max: 20, idle_timeout: 60, connection: { statement_timeout: 30000 } }`, or the credentials
+   * `{ username, password: () => password }`. See API.md.
    * @type {s.$Optional<s.Schema<import('postgres').Options<{}>>>}
    */
   postgresOptions: /** @type {s.$Optional<s.Schema<import('postgres').Options<{}>>>} */ (s.$any.optional),
   persistence: s.$array($persistencePlugin),
+  /**
+   * Experimental: merge updates with the native yrs binding (`@y-crdt/yn`) instead of `@y/y`.
+   * Prunes always run on `@y/y`. See README.md. (default: false)
+   */
+  useYNative: s.$boolean.optional,
   /**
    * The auth plugin: a subclass of `AuthPlugin`, built by `createAuthPlugin` (or written by hand,
    * without its guards - see `AuthPlugin`). yhub instantiates it with itself at startup
@@ -785,6 +792,11 @@ export const $config = s.$object({
   }).optional,
   worker: s.$object({
     taskConcurrency: s.$number,
+    /**
+     * After this timeout, a worker will pick up a task and clean up a stream. Every worker should
+     * use the same value. (default: 120 seconds)
+     */
+    taskDebounce: s.$number.optional,
     /**
      * Maximum time in ms a compaction task may run. A task that exceeds it - stuck where it can't
      * be killed, e.g. on a wedged s3 or postgres socket - is abandoned: its lease is no longer

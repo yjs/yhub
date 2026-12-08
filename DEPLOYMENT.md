@@ -28,8 +28,8 @@ Valkey speaks it. A proxy between y/hub and Redis must speak it too.
 **Environment variable:**
 
 ```bash
-REDIS=redis://localhost:6379
-REDIS_PREFIX=yhub
+YHUB_REDIS_URL=redis://:password@localhost:6379
+YHUB_REDIS_PREFIX=yhub
 ```
 
 The prefix must not contain `{`: every key carries a hash tag (`{prefix}:doc:{<org>}:...`).
@@ -68,11 +68,11 @@ discard updates that the worker has not yet persisted.
 
 ### Redis Cluster
 
-Set `redis.mode: 'cluster'` (`REDIS_MODE=cluster` for the bin scripts). `REDIS` then names one node
-of the cluster, and y/hub discovers the others. To start while that node is unreachable, name
-several: an array of urls in `redis.url`, separated by commas in `REDIS`. y/hub asks them one
-after the other until one answers. The user, the password and `rediss:` of the first url apply
-to every node. Servers and workers must all be configured the same way.
+Set `redis.mode: 'cluster'` (`YHUB_REDIS_MODE=cluster` for the bin scripts). `YHUB_REDIS_URL` then
+names one node of the cluster, and y/hub discovers the others. To start while that node is
+unreachable, name several: an array of urls in `redis.url`, separated by commas in `YHUB_REDIS_URL`.
+y/hub asks them one after the other until one answers. The user, the password and `rediss:` of the
+first url apply to every node. Servers and workers must all be configured the same way.
 
 Every key that belongs to an org carries the hash tag `{<org>}`, so all of an org's documents live
 in one slot, and with it on one shard. The orgs spread over the shards. The global indexes - which
@@ -115,10 +115,10 @@ What to know before running on a cluster:
 ### Redis Sentinel
 
 For one primary with replicas that sentinels watch. Set `redis.mode: 'sentinel'` and
-`redis.sentinelName` to the name the sentinels call the master (`REDIS_MODE=sentinel` and
-`REDIS_SENTINEL_NAME` for the bin scripts). `REDIS` then names one sentinel. y/hub asks it for
-the master and for the other sentinels, sends every command to the master, and follows a failover
-by itself. Servers and workers must all be configured the same way.
+`redis.sentinelName` to the name the sentinels call the master (`YHUB_REDIS_MODE=sentinel` and
+`YHUB_REDIS_SENTINEL_NAME` for the bin scripts). `YHUB_REDIS_URL` then names one sentinel. y/hub
+asks it for the master and for the other sentinels, sends every command to the master, and follows a
+failover by itself. Servers and workers must all be configured the same way.
 
 ```js
 redis: {
@@ -133,8 +133,9 @@ What the url means:
 
 * **Host and port: one sentinel** (port 26379 if none is given). It must answer when a process
   starts; from then on y/hub knows every sentinel. To start while that sentinel is down, name
-  several: an array of urls in `redis.url`, separated by commas in `REDIS`, which y/hub asks in
-  the order given. A name that resolves to all of them, such as a Kubernetes Service, works too.
+  several: an array of urls in `redis.url`, separated by commas in `YHUB_REDIS_URL`, which y/hub
+  asks in the order given. A name that resolves to all of them, such as a Kubernetes Service, works
+  too.
 * **User, password and database: those of the Redis nodes,** as in the other modes. With several
   urls they are those of the first.
 * **`rediss:`** turns on TLS for the sentinels and the nodes alike.
@@ -142,7 +143,7 @@ What the url means:
 `redis.sentinelOptions` is passed to the Redis client's `createSentinel`:
 
 * **Sentinels that ask for a password of their own** get it from
-  `sentinelOptions.sentinelClientOptions` (`REDIS_SENTINEL_PASSWORD` for the bin scripts).
+  `sentinelOptions.sentinelClientOptions` (`YHUB_REDIS_SENTINEL_PASSWORD` for the bin scripts).
 * **Sentinels that hand out addresses y/hub cannot reach** (another network, NAT) need
   `sentinelOptions.nodeAddressMap`.
 
@@ -188,21 +189,21 @@ What to know before running with sentinels:
 * **A primary without persistence must not restart by itself.** It would come back empty before
   the sentinels notice, and its replicas would copy the empty state. This is Redis's own advice
   for replication; y/hub cannot detect it.
-* **For the migration from 0.11,** `bin/migrate-redis.js` connects to `REDIS` as a single node.
-  Point it at the master.
+* **For the migration from 0.11,** `bin/migrate-redis.js` connects to `YHUB_REDIS_URL` as a single
+  node. Point it at the master.
 
 ### Upgrading from 0.11
 
 The Redis keys changed, and the two layouts do not work together. The upgrade is stop-the-world:
 
 1. Stop every server and worker of the old release.
-2. Run `npm run start:migrate-redis` (`bin/migrate-redis.js`, with `REDIS` and `REDIS_PREFIX`
-   set) once. It renames the document streams and quarantines, moves the tasks into per-org
-   queues, drops presence from the streams, rewrites the stamps of the updated-orgs index (a
-   cursor of `GET /updated/v1` stays valid) and drops the response cache. It exits with 1 if it
-   could not migrate a key. A second run finds nothing to do, and a run that broke off can be
+2. Run `npm run start:migrate-redis` (`bin/migrate-redis.js`, with `YHUB_REDIS_URL` and
+   `YHUB_REDIS_PREFIX` set) once. It renames the document streams and quarantines, moves the tasks
+   into per-org queues, drops presence from the streams, rewrites the stamps of the updated-orgs
+   index (a cursor of `GET /updated/v1` stays valid) and drops the response cache. It exits with 1
+   if it could not migrate a key. A second run finds nothing to do, and a run that broke off can be
    run again.
-3. Start the new release. If you lowered `REDIS_MIN_MESSAGE_LIFETIME`, set it to at least 20000
+3. Start the new release. If you lowered `YHUB_REDIS_MIN_MESSAGE_LIFETIME`, set it to at least 20000
    for the servers first: with less, every reconnect to Redis closes a server's websockets.
 
 The standalone Docker image runs the migration by itself each time it starts, before y/hub. A
@@ -228,7 +229,7 @@ table surfaces as `relation "..." does not exist` on the first request that need
 **Environment variable:**
 
 ```bash
-POSTGRES=postgres://user:password@host:5432/database
+YHUB_POSTGRES_URL=postgres://user:password@host:5432/database
 ```
 
 ---
@@ -240,13 +241,18 @@ Create an S3 bucket for storing document blobs. The bucket name is configurable.
 **Environment variables:**
 
 ```bash
-S3_ENDPOINT=s3.amazonaws.com    # or your S3-compatible endpoint
-S3_PORT=443
-S3_SSL=true
-S3_ACCESS_KEY=your-access-key
-S3_SECRET_KEY=your-secret-key
-S3_YHUB_BUCKET=yhub
+YHUB_S3_REGION=eu-central-1          # AWS S3: the bucket's region; other stores: default us-east-1
+YHUB_S3_ACCESS_KEY=your-access-key   # unset: the AWS SDK's credential chain (IAM roles, profiles)
+YHUB_S3_SECRET_KEY=your-secret-key
+YHUB_S3_BUCKET=yhub
+# only for a store other than AWS S3:
+# YHUB_S3_ENDPOINT=https://s3.example.com
+# YHUB_S3_FORCE_PATH_STYLE=false     # default: path-style urls for any endpoint but AWS S3
 ```
+
+yhub talks to the store through `@aws-sdk/client-s3`. A variable left unset is left to the SDK:
+`AWS_REGION`, `AWS_ENDPOINT_URL_S3`, and its default credential chain apply. See
+[the S3 plugin](README.md#s3-persistence-s3persistencev1) for retries and timeouts.
 
 ---
 
@@ -354,53 +360,43 @@ app.get('/auth/token', async (req, res) => {
 
 ## 5. Full Environment Configuration
 
+[`.env.template`](./.env.template) lists every variable yhub reads, named after the part of yhub
+it configures: `YHUB_*` for what the server and the worker share, `YHUB_SERVER_*` for the server
+(`YHUB_SERVER_WS_*` for its websocket messages), `YHUB_WORKER_*` for the worker. A production setup
+typically sets:
+
 ```bash
-# Redis
-REDIS=redis://localhost:6379
-REDIS_PREFIX=yhub
-# REDIS names one node of a Redis Cluster, or several, separated by commas
-# REDIS_MODE=cluster
-# REDIS names one sentinel, or several, separated by commas
-# REDIS_MODE=sentinel
-# REDIS_SENTINEL_NAME=mymaster
-# REDIS_SENTINEL_PASSWORD=...
-
-# PostgreSQL
-POSTGRES=postgres://user:password@host:5432/database
-
-# S3
-S3_ENDPOINT=s3.amazonaws.com
-S3_PORT=443
-S3_SSL=true
-S3_ACCESS_KEY=your-access-key
-S3_SECRET_KEY=your-secret-key
-S3_YHUB_BUCKET=yhub
+YHUB_REDIS_URL=rediss://:password@redis.example.com:6379
+YHUB_REDIS_PREFIX=yhub
+YHUB_POSTGRES_URL=postgres://yhub:password@db.example.com:5432/yhub?sslmode=require
+YHUB_S3_REGION=eu-central-1
+YHUB_S3_ACCESS_KEY=...        # unset: the AWS SDK's credential chain (IAM roles, profiles)
+YHUB_S3_SECRET_KEY=...
+YHUB_S3_BUCKET=yhub
+PORT=4400
+YHUB_SERVER_CORS_ORIGIN=https://app.example.com
 
 # Authentication — read by your application (token endpoint + auth plugin),
 # not by y/hub itself
 AUTH_PUBLIC_KEY=...
 AUTH_PRIVATE_KEY=...
-
-# Server (optional)
-PORT=4400
-# Origin(s) allowed to call the api from a browser - comma-separated for an allowlist, an entry
-# may start its host with '*.': https://*.example.com matches every host under example.com. While unset,
-# cross-origin browser access is closed (same-origin pages and non-browser clients always work);
-# '*' opens the api to every origin and logs a warning. Cross-origin websocket connections and
-# api requests are denied unless the origin is allowed - browsers do not apply cors to those
-# requests, so yhub does.
-CORS_ORIGIN=https://app.example.com
-# Max request header bytes (cookies included); requests over it are rejected with 431.
-# uWebSockets.js default: 4096. Must be present in the environment at process startup.
-# UWS_HTTP_MAX_HEADERS_SIZE=32768
-
-# Logging (optional): trace | debug | info | warn | error | fatal | silent
-LOG_LEVEL=info
-
-# Graceful shutdown (optional): ms that SIGTERM/SIGINT wait at most for running compaction tasks
-# and for websocket clients to acknowledge the close
-SHUTDOWN_DRAIN_MS=15000
 ```
+
+We recommend one url per connection, with the host, the port and the credentials in it -
+percent-encode a password with special characters (`encodeURIComponent`). yhub takes the
+credentials out of the url before it logs it or keeps it. The parts fill in what a url leaves out:
+`_PORT` its port, `_USERNAME` and `_PASSWORD` its credentials - a way to keep the password in a
+secret of its own. Without a url, `_HOST`, `_PORT`, `_USERNAME` and `_PASSWORD` make one. A part
+that disagrees with the url stops yhub.
+
+**Kubernetes:** set `enableServiceLinks: false` in the pod spec of yhub's servers and workers.
+Kubernetes otherwise sets `<SERVICE>_PORT=tcp://<ip>:<port>` in every pod for every Service of the
+namespace, and a Service named `yhub-redis`, `yhub-postgres` or `yhub-s3` sets a variable that yhub
+reads (`YHUB_REDIS_PORT`, ...). yhub refuses such a value at startup and says so.
+
+yhub ignores the variables of earlier releases (`REDIS`, `POSTGRES`, `S3_YHUB_BUCKET`, ...): rename
+them when upgrading, see the CHANGELOG. An unrenamed `S3_YHUB_BUCKET`, for one, turns S3
+persistence off.
 
 ---
 
@@ -454,10 +450,10 @@ send) and `SIGINT` (Ctrl-C), calling [`yhub.destroy`](API.md#yhubdestroyopts):
 * Then the redis, postgres and compute-pool resources are released and the process exits by
   itself, with code 0.
 
-Both waits are bounded by `SHUTDOWN_DRAIN_MS` (default 15 000) and run at the same time. That is an
-upper bound for slow compactions: closing the websockets takes milliseconds, and the process exits
-as soon as the running tasks are done. A task that is still running when the time is up is
-claimed by another worker within twice `REDIS_TASK_DEBOUNCE`. Pressing Ctrl-C a second time
+Both waits are bounded by `YHUB_SHUTDOWN_DRAIN_MS` (default 15 000) and run at the same time. That
+is an upper bound for slow compactions: closing the websockets takes milliseconds, and the process
+exits as soon as the running tasks are done. A task that is still running when the time is up is
+claimed by another worker within twice `YHUB_WORKER_TASK_DEBOUNCE`. Pressing Ctrl-C a second time
 kills the process at once.
 
 The S3 plugin deletes superseded objects 10 seconds after a compaction replaced them. Those
@@ -465,16 +461,16 @@ pending deletes keep the process alive until they have run, so the process can s
 long after the drain.
 
 Give the process time to finish before it is killed. In the worst case a worker takes
-`SHUTDOWN_DRAIN_MS` plus about 13 seconds: the delete delay, and one retry of a delete that hit a
-transient S3 error. That is about 28 seconds with the defaults. A server without a worker exits
-within milliseconds, unless a hard deletion just queued S3 deletes.
+`YHUB_SHUTDOWN_DRAIN_MS` plus a little over 10 seconds: the delete delay, and the retries of a
+delete that hit a transient S3 error. That is about 26 seconds with the defaults. A server without a
+worker exits within milliseconds, unless a hard deletion just queued S3 deletes.
 
 * Kubernetes: the default `terminationGracePeriodSeconds` of 30 covers the defaults. Raise it by
-  as much as you raise `SHUTDOWN_DRAIN_MS`.
+  as much as you raise `YHUB_SHUTDOWN_DRAIN_MS`.
 * Docker: the default stop timeout of 10 seconds is too short for a worker. Set
   `stop_grace_period: 30s` in compose (the bundled `compose.yaml` does), or pass
   `docker stop -t 30`. An image can't set this itself.
 
 A process killed with `SIGKILL` drops its connections without a close frame. Its tasks are
-claimed again within twice `REDIS_TASK_DEBOUNCE` and nothing is lost, but any pending S3 deletes
-are orphaned.
+claimed again within twice `YHUB_WORKER_TASK_DEBOUNCE` and nothing is lost, but any pending S3
+deletes are orphaned.

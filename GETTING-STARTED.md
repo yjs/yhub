@@ -23,10 +23,10 @@ const grant = createDocumentPermissions({
 
 const yhub = await createYHub({
   redis: {
-    url: env.getConf('REDIS'),           // e.g. 'redis://localhost:6379'
+    url: env.getConf('YHUB_REDIS_URL'),  // e.g. 'redis://localhost:6379'
     prefix: 'yhub'
   },
-  postgres: env.getConf('POSTGRES'),      // e.g. 'postgres://user:pass@localhost:5432/db'
+  postgres: env.getConf('YHUB_POSTGRES_URL'), // e.g. 'postgres://user:pass@localhost:5432/db'
   persistence: [],
   // The auth plugin. Every function is optional and receives the yhub instance first - one you
   // leave out keeps the AuthPlugin default: an anonymous caller, a permissions getter that throws
@@ -151,8 +151,8 @@ import { createYHub, createAuthPlugin } from '@y/hub'
 import * as env from 'lib0/environment'
 
 await createYHub({
-  redis: { url: env.getConf('REDIS'), prefix: 'yhub' },
-  postgres: env.getConf('POSTGRES'),
+  redis: { url: env.getConf('YHUB_REDIS_URL'), prefix: 'yhub' },
+  postgres: env.getConf('YHUB_POSTGRES_URL'),
   persistence: [],
   auth: createAuthPlugin({ /* ... */ }),
   server: { port: 4400 },
@@ -167,8 +167,8 @@ import { createYHub } from '@y/hub'
 import * as env from 'lib0/environment'
 
 await createYHub({
-  redis: { url: env.getConf('REDIS'), prefix: 'yhub' },
-  postgres: env.getConf('POSTGRES'),
+  redis: { url: env.getConf('YHUB_REDIS_URL'), prefix: 'yhub' },
+  postgres: env.getConf('YHUB_POSTGRES_URL'),
   persistence: [],
   server: null,  // No server in this process
   worker: { taskConcurrency: 5 }
@@ -188,18 +188,22 @@ import * as env from 'lib0/environment'
 
 const yhub = await createYHub({
   redis: {
-    url: env.getConf('REDIS'),
+    url: env.getConf('YHUB_REDIS_URL'),
     prefix: 'yhub'
   },
-  postgres: env.getConf('POSTGRES'),  // Still required for metadata
+  postgres: env.getConf('YHUB_POSTGRES_URL'),  // Still required for metadata
   persistence: [
     new S3PersistenceV1({
-      bucket: env.getConf('S3_YHUB_BUCKET'),
-      endPoint: env.getConf('S3_ENDPOINT'),      // e.g. 's3.amazonaws.com' or 'localhost'
-      port: parseInt(env.getConf('S3_PORT')),    // e.g. 443 for AWS, locally the port allocated by 'npm run dev:env'
-      useSSL: env.getConf('S3_SSL') === 'true',
-      accessKey: env.getConf('S3_ACCESS_KEY'),
-      secretKey: env.getConf('S3_SECRET_KEY')
+      bucket: env.getConf('YHUB_S3_BUCKET'),
+      // the S3ClientConfig of @aws-sdk/client-s3
+      client: {
+        endpoint: env.getConf('YHUB_S3_ENDPOINT') ?? undefined,  // e.g. 'http://localhost:9010'; unset for AWS S3
+        region: env.getConf('YHUB_S3_REGION') ?? undefined,  // AWS S3: e.g. 'eu-central-1'; other stores: default 'us-east-1'
+        credentials: {
+          accessKeyId: env.getConf('YHUB_S3_ACCESS_KEY'),
+          secretAccessKey: env.getConf('YHUB_S3_SECRET_KEY')
+        }
+      }
     })
   ],
   auth: createAuthPlugin({ /* ... */ }),
@@ -214,14 +218,15 @@ const yhub = await createYHub({
 
 ### Environment Variables
 
+The names yhub's own bin scripts read - [`.env.template`](./.env.template) lists them all:
+
 ```bash
 # S3 configuration
-S3_ENDPOINT=localhost       # 's3.amazonaws.com' for AWS S3
-S3_PORT=9010               # 443 for AWS S3
-S3_SSL=false               # true for AWS S3
-S3_ACCESS_KEY=your-access-key
-S3_SECRET_KEY=your-secret-key
-S3_YHUB_BUCKET=yhub
+YHUB_S3_ENDPOINT=http://localhost:9010   # leave unset for AWS S3
+# YHUB_S3_REGION=eu-central-1            # your bucket's region on AWS S3
+YHUB_S3_ACCESS_KEY=your-access-key
+YHUB_S3_SECRET_KEY=your-secret-key
+YHUB_S3_BUCKET=yhub
 ```
 
 ### How It Works
@@ -258,12 +263,10 @@ volumes:
 
 Then configure with:
 ```bash
-S3_ENDPOINT=localhost
-S3_PORT=9010
-S3_SSL=false
-S3_ACCESS_KEY=yhub-dev-access-key
-S3_SECRET_KEY=yhub-dev-secret-key
-S3_YHUB_BUCKET=yhub
+YHUB_S3_ENDPOINT=http://localhost:9010
+YHUB_S3_ACCESS_KEY=yhub-dev-access-key
+YHUB_S3_SECRET_KEY=yhub-dev-secret-key
+YHUB_S3_BUCKET=yhub
 ```
 
 ## Docker
@@ -299,8 +302,8 @@ services:
     build: .
     command: node server.js
     environment:
-      REDIS: redis://redis:6379
-      POSTGRES: postgres://yhub:yhub@postgres:5432/yhub
+      YHUB_REDIS_URL: redis://redis:6379
+      YHUB_POSTGRES_URL: postgres://yhub:yhub@postgres:5432/yhub
       AUTH_PUBLIC_KEY: ${AUTH_PUBLIC_KEY}  # the app's token verification key — consumed by your auth plugin, not by yhub
     ports: ["4400:4400"]
     depends_on: [redis, postgres]
@@ -311,8 +314,8 @@ services:
     build: .
     command: node worker.js
     environment:
-      REDIS: redis://redis:6379
-      POSTGRES: postgres://yhub:yhub@postgres:5432/yhub
+      YHUB_REDIS_URL: redis://redis:6379
+      YHUB_POSTGRES_URL: postgres://yhub:yhub@postgres:5432/yhub
     depends_on: [redis, postgres]
     deploy:
       replicas: 1  # Usually 1-2 workers suffice

@@ -1,17 +1,34 @@
 import * as t from '../types.js'
 import * as s from 'lib0/schema'
 import * as buffer from 'lib0/buffer'
-import * as promise from 'lib0/promise'
-import { Client as S3Client } from 'minio'
-import { Readable } from 'stream'
-import http from 'http'
-import https from 'https'
+import {
+  S3Client,
+  HeadBucketCommand,
+  CreateBucketCommand,
+  PutObjectCommand,
+  GetObjectCommand,
+  DeleteObjectCommand,
+  CreateMultipartUploadCommand,
+  UploadPartCommand,
+  CompleteMultipartUploadCommand,
+  AbortMultipartUploadCommand
+} from '@aws-sdk/client-s3'
 import { logger } from '../logger.js'
 
 const log = logger.child({ module: 's3' })
 
 /**
- * @typedef {{ bucket: string, endPoint: string, port: number, useSSL: boolean, accessKey: string, secretKey: string, enable?: boolean, branches?: true | Array<string>, deleteVersions?: boolean, retryDelay?: number, deleteDelay?: number, requestTimeout?: number }} S3Conf
+ * @typedef {object} S3Conf
+ * @property {string} bucket
+ * @property {import('@aws-sdk/client-s3').S3ClientConfig} [client] The configuration of the
+ * `S3Client` (`region`, `endpoint`, `credentials`, `forcePathStyle`, `maxAttempts`, ...), as
+ * `@aws-sdk/client-s3` documents it. yhub adds defaults of its own: for an `endpoint` other than
+ * AWS S3, `region` is `us-east-1` and `forcePathStyle` is true; unless `requestHandler` is a
+ * handler instance, its `socketTimeout` is 60000.
+ * @property {boolean} [enable]
+ * @property {true | Array<string>} [branches]
+ * @property {boolean} [deleteVersions]
+ * @property {number} [deleteDelay]
  */
 
 export const $retrievableS3Asset = s.$object({
@@ -25,47 +42,20 @@ export const $retrievableS3Asset = s.$object({
  * @typedef {s.Unwrap<typeof $retrievableS3Asset>} RetrievableS3Asset
  */
 
-const TRANSIENT_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ESOCKETTIMEDOUT'])
-const TRANSIENT_RE = /ECONNRESET|socket hang up|EPIPE/i
-const S3_PART_SIZE = 5 * 1024 * 1024
+/**
+ * Objects up to this size are stored with one request, larger ones in parts of this size - a proxy
+ * in front of the store may refuse a large request body.
+ */
+const PART_SIZE = 5 * 1024 * 1024
 
 /**
- * Transient errors are temporary network failures where retrying the same request is expected to
- * succeed (e.g. a keepalive connection dropped by the server, a momentary timeout, or throttling).
+ * Whether `endpoint` is the url of a store other than AWS S3. An endpoint given in another form
+ * (an object, a provider) is left to the SDK's default.
  *
- * @param {unknown} err
+ * @param {import('@aws-sdk/client-s3').S3ClientConfig['endpoint']} endpoint
  */
-const isTransient = (err) => {
-  if (!(err instanceof Error)) return false
-  const code = /** @type {any} */ (err).code
-  const status = /** @type {any} */ (err).statusCode
-  return TRANSIENT_CODES.has(code) ||
-    TRANSIENT_RE.test(code) ||
-    TRANSIENT_RE.test(err.message) ||
-    status === 503 ||
-    status === 429
-}
-
-/**
- * Run `op`, retrying it once after `delay` ms if it failed with a transient error.
- *
- * @template T
- * @param {string} action
- * @param {string} path
- * @param {number} delay
- * @param {() => Promise<T>} op
- * @return {Promise<T>}
- */
-const retryTransient = async (action, path, delay, op) => {
-  try {
-    return await op()
-  } catch (e) {
-    if (!isTransient(e)) throw e
-    log.warn({ err: e, path }, `transient error ${action} object, retrying`)
-    await promise.wait(delay)
-    return op()
-  }
-}
+const isOtherStore = endpoint =>
+  typeof endpoint === 'string' && !/(^|\.)amazonaws\.com(\.cn)?$/.test(URL.parse(endpoint)?.hostname ?? '')
 
 /**
  * @implements {t.PersistencePlugin}
@@ -79,21 +69,23 @@ export class S3PersistenceV1 {
     this.enable = s3conf.enable ?? true
     this.branches = s3conf.branches ?? true
     this.deleteVersions = s3conf.deleteVersions ?? true
-    this.retryDelay = s3conf.retryDelay ?? 1_000
     this.deleteDelay = s3conf.deleteDelay ?? 10_000
-    const Agent = s3conf.useSSL ? https.Agent : http.Agent
-    // 0 disables the timeout - the socket then never emits 'timeout'
-    this._agent = new Agent({ keepAlive: true, keepAliveMsecs: 30_000, timeout: s3conf.requestTimeout ?? 60_000 })
-    // the agent's `timeout` only emits 'timeout' on an in-flight request, and minio never listens
-    // for it - the request would hang on. Destroying the socket rejects the request, or its
-    // response stream, with a transient error that `retryTransient` retries once.
-    const createConnection = this._agent.createConnection.bind(this._agent)
-    this._agent.createConnection = (opts, cb) => {
-      const socket = createConnection(opts, cb)
-      socket?.on('timeout', () => socket.destroy(Object.assign(new Error('s3 request timed out'), { code: 'ETIMEDOUT' })))
-      return socket
-    }
-    this.s3client = new S3Client({ ...s3conf, transportAgent: this._agent, partSize: S3_PART_SIZE })
+    const client = s3conf.client ?? {}
+    const otherStore = isOtherStore(client.endpoint)
+    const handler = /** @type {any} */ (client.requestHandler)
+    this.s3client = new S3Client({
+      ...client,
+      // for AWS S3 the region picks the endpoint, so the SDK looks it up (AWS_REGION, profiles).
+      // Another store only finds it in the request signature, and nearly all of them take the one
+      // minio and most tools sign with when none is configured. AWS_REGION is about AWS, not them.
+      region: client.region ?? (otherStore ? 'us-east-1' : undefined),
+      // as minio does: AWS S3 serves a bucket by host name (bucket.s3.amazonaws.com), most other
+      // stores only by path (store.example.com/bucket) - they would need a dns entry per bucket
+      forcePathStyle: client.forcePathStyle ?? otherStore,
+      // the SDK waits forever on a socket that went silent - and with it the compaction or the
+      // initial sync that needs the request
+      requestHandler: typeof handler?.handle === 'function' ? handler : { socketTimeout: 60_000, ...handler }
+    })
   }
 
   /**
@@ -105,13 +97,19 @@ export class S3PersistenceV1 {
 
   async init () {
     log.info({ bucket: this.bucket }, 'checking if S3 bucket exists')
-    const exists = await this.s3client.bucketExists(this.bucket)
-    if (!exists) {
-      log.info({ bucket: this.bucket }, 'creating S3 bucket')
-      await this.s3client.makeBucket(this.bucket)
-      log.info({ bucket: this.bucket }, 'S3 bucket created')
-    } else {
+    try {
+      await this.s3client.send(new HeadBucketCommand({ Bucket: this.bucket }))
       log.info({ bucket: this.bucket }, 'S3 bucket already exists')
+    } catch (e) {
+      if (/** @type {any} */ (e)?.$metadata?.httpStatusCode !== 404) throw e
+      log.info({ bucket: this.bucket }, 'creating S3 bucket')
+      // outside us-east-1, AWS refuses a bucket without a location on a regional endpoint
+      const region = await this.s3client.config.region()
+      await this.s3client.send(new CreateBucketCommand({
+        Bucket: this.bucket,
+        CreateBucketConfiguration: region === 'us-east-1' ? undefined : { LocationConstraint: /** @type {any} */ (region) }
+      }))
+      log.info({ bucket: this.bucket }, 'S3 bucket created')
     }
   }
 
@@ -123,20 +121,54 @@ export class S3PersistenceV1 {
   async store (assetId, asset) {
     if (this.enable && (this.branches === true || this.branches.includes(assetId.branch))) {
       const path = t.assetIdToString(assetId)
-      const file = Buffer.from(buffer.encodeAny(asset))
-      const put = () => this.s3client.putObject(this.bucket, path, Readable.from(file), file.length)
-      const res = await retryTransient('storing', path, this.retryDelay, put)
+      const res = await this._put(path, buffer.encodeAny(asset)).catch(err => {
+        log.error({ err, path }, 'error storing object')
+        throw err
+      })
       /** @type {RetrievableS3Asset} */
       const reference = {
         type: 'asset:retrievable:v1',
         plugin: this.pluginid
       }
-      if (typeof res.versionId === 'string') {
-        reference.versionId = res.versionId
+      if (typeof res.VersionId === 'string') {
+        reference.versionId = res.VersionId
       }
       return reference
     }
     return null
+  }
+
+  /**
+   * Store `file` at `path`: with one request up to `PART_SIZE`, as a multipart upload beyond - the
+   * way `@aws-sdk/lib-storage` does it, one part after the other.
+   *
+   * @param {string} path
+   * @param {Uint8Array} file
+   * @return {Promise<{ VersionId?: string }>}
+   */
+  async _put (path, file) {
+    const Bucket = this.bucket
+    const Key = path
+    if (file.length <= PART_SIZE) {
+      return this.s3client.send(new PutObjectCommand({ Bucket, Key, Body: file }))
+    }
+    // the parts carry the checksum the SDK computes by default, so the upload must announce it
+    const checksum = await this.s3client.config.requestChecksumCalculation() === 'WHEN_SUPPORTED'
+    const { UploadId } = await this.s3client.send(new CreateMultipartUploadCommand({ Bucket, Key, ChecksumAlgorithm: checksum ? 'CRC32' : undefined }))
+    try {
+      const Parts = []
+      for (let PartNumber = 1; (PartNumber - 1) * PART_SIZE < file.length; PartNumber++) {
+        const Body = file.subarray((PartNumber - 1) * PART_SIZE, PartNumber * PART_SIZE)
+        const { ETag, ChecksumCRC32 } = await this.s3client.send(new UploadPartCommand({ Bucket, Key, UploadId, PartNumber, Body }))
+        Parts.push({ ETag, PartNumber, ChecksumCRC32 })
+      }
+      return await this.s3client.send(new CompleteMultipartUploadCommand({ Bucket, Key, UploadId, MultipartUpload: { Parts } }))
+    } catch (e) {
+      // the uploaded parts are billed until the upload is aborted
+      await this.s3client.send(new AbortMultipartUploadCommand({ Bucket, Key, UploadId }))
+        .catch(err => log.error({ err, path }, 'error aborting multipart upload'))
+      throw e
+    }
   }
 
   /**
@@ -147,23 +179,38 @@ export class S3PersistenceV1 {
   async retrieve (assetId, assetInfo) {
     if ($retrievableS3Asset.check(assetInfo)) {
       const path = t.assetIdToString(assetId)
-      const get = async () => {
-        try {
-          const stream = await this.s3client.getObject(this.bucket, path)
-          const chunks = []
-          for await (const chunk of stream) {
-            chunks.push(chunk)
-          }
-          return Buffer.concat(chunks)
-        } catch (e) {
-          if (/** @type {any} */ (e)?.code === 'NoSuchKey') return null
-          throw e
-        }
-      }
-      const data = await retryTransient('retrieving', path, this.retryDelay, get)
+      const data = await this._get(path).catch(err => {
+        log.error({ err, path }, 'error retrieving object')
+        throw err
+      })
       return data && t.$asset.expect(buffer.decodeAny(data))
     }
     return null
+  }
+
+  /**
+   * Download the object at `path`, null if there is none. The SDK retries a request that fails,
+   * but not a download that breaks off after the response began - that one is fetched once more.
+   *
+   * @param {string} path
+   * @param {boolean} [retry]
+   * @return {Promise<Uint8Array?>}
+   */
+  async _get (path, retry = true) {
+    let body
+    try {
+      body = (await this.s3client.send(new GetObjectCommand({ Bucket: this.bucket, Key: path }))).Body
+    } catch (err) {
+      if (/** @type {any} */ (err)?.name === 'NoSuchKey') return null
+      throw err
+    }
+    try {
+      return await /** @type {NonNullable<typeof body>} */ (body).transformToByteArray()
+    } catch (err) {
+      if (!retry) throw err
+      log.warn({ err, path }, 'download of object broke off, fetching it once more')
+      return this._get(path, false)
+    }
   }
 
   /**
@@ -190,7 +237,7 @@ export class S3PersistenceV1 {
   }
 
   /**
-   * Remove the object at `path`, retrying once on a transient error - the erase is deferred and
+   * Remove the object at `path`. The SDK retries a transient failure - the erase is deferred and
    * unobserved, so a dropped connection would otherwise orphan the object. With `deleteVersions`
    * (the default) the version recorded on the reference is deleted directly; unrecorded versions
    * and the delete markers plain deletes leave on a versioned bucket are the operator's cleanup,
@@ -200,7 +247,6 @@ export class S3PersistenceV1 {
    * @param {string} [versionId]
    */
   _erase (path, versionId) {
-    return retryTransient('deleting', path, this.retryDelay, () =>
-      this.s3client.removeObject(this.bucket, path, this.deleteVersions && versionId != null ? { versionId } : {}))
+    return this.s3client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: path, VersionId: this.deleteVersions ? versionId : undefined }))
   }
 }

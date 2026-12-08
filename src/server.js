@@ -332,7 +332,7 @@ export class WSUser {
       // ydoc fan-out needs no gate: ydoc read is an upgrade invariant, maintained by recheckAuth
       const frame = batchFrame(ms, ms => {
         const ydocUpdates = ms.flatMap(m => m.type === 'ydoc:update:v1' ? [m.update] : [])
-        return ydocUpdates.length > 0 ? protocol.encodeSyncUpdate(mergeUpdates(false, ydocUpdates)) : null
+        return ydocUpdates.length > 0 ? protocol.encodeSyncUpdate(mergeUpdates(false, ydocUpdates, undefined, this.yhub.conf.useYNative)) : null
       })
       frame !== null && this.sendData(frame)
     }

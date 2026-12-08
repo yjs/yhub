@@ -1,5 +1,6 @@
 import * as Y from '@y/y'
 import * as t from 'lib0/testing'
+import { paginateListObjectsV2, DeleteObjectsCommand } from '@aws-sdk/client-s3'
 import * as promise from 'lib0/promise'
 import * as buffer from 'lib0/buffer'
 import * as decoding from 'lib0/decoding'
@@ -96,8 +97,8 @@ const listS3Objects = async (yhub, docRef) => {
    * @type {Array<string>}
    */
   const names = []
-  for await (const obj of s3.s3client.listObjectsV2(s3.bucket, prefix, true)) {
-    obj.name != null && names.push(obj.name)
+  for await (const page of paginateListObjectsV2({ client: s3.s3client }, { Bucket: s3.bucket, Prefix: prefix })) {
+    page.Contents?.forEach(obj => obj.Key != null && names.push(obj.Key))
   }
   return names
 }
@@ -460,7 +461,7 @@ export const testMissingObjectRowIsPurged = async tc => {
   const names = await listS3Objects(yhub, defaultDocRef)
   t.assert(names.length > 0, 's3 objects exist')
   const s3 = /** @type {any} */ (yhub.conf.persistence[0])
-  await s3.s3client.removeObjects(s3.bucket, names)
+  await s3.s3client.send(new DeleteObjectsCommand({ Bucket: s3.bucket, Delete: { Objects: names.map(Key => ({ Key })) } }))
   t.assert((await listS3Objects(yhub, defaultDocRef)).length === 0, 'their objects are gone behind our back')
   dropClients()
   await yhub.deleteDoc(defaultDocRef, { hard: true })

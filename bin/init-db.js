@@ -2,8 +2,9 @@
 
 import postgres from 'postgres'
 import * as env from 'lib0/environment'
-import { Client as S3Client } from 'minio'
+import { S3PersistenceV1 } from '@y/hub/plugins/s3'
 import { logger, describeUrl } from '../src/logger.js'
+import { postgresFromEnv, withDatabase, s3ClientConfFromEnv, logLevelFromEnv } from './env-conf.js'
 
 const log = logger.child({ module: 'init-db' })
 
@@ -98,9 +99,10 @@ const initTables = async sql => {
 
 /**
  * Initialize the database and tables for y/hub
- * @param {string} postgresUrl - postgres://username:password@host:port/database
+ * @param {string} postgresUrl - postgres://host:port/database
+ * @param {import('postgres').Options<{}>} options - the credentials
  */
-async function init (postgresUrl) {
+async function init (postgresUrl, options) {
   log.info({ postgres: describeUrl(postgresUrl) }, 'initializing database')
   // Extract database from URL path
   const database = new URL(postgresUrl).pathname.slice(1)
@@ -112,7 +114,7 @@ async function init (postgresUrl) {
     const url = new URL(postgresUrl)
     url.pathname = '/postgres'
     const adminDbUrl = url.toString()
-    const adminSql = postgres(adminDbUrl, { max: 1 })
+    const adminSql = postgres(adminDbUrl, { ...options, max: 1 })
     try {
       const dbExists = await adminSql`
         SELECT EXISTS (
@@ -133,7 +135,7 @@ async function init (postgresUrl) {
 
   // Step 2: Create tables
   log.info('creating tables')
-  const sql = postgres(postgresUrl, { max: 1 })
+  const sql = postgres(postgresUrl, { ...options, max: 1 })
   try {
     await initTables(sql)
   } finally {
@@ -142,46 +144,27 @@ async function init (postgresUrl) {
   log.info({ postgres: describeUrl(postgresUrl) }, 'initialization done')
 }
 
-/**
- * Initialize S3 bucket if it doesn't exist
- * @param {S3Client} s3client
- * @param {string} bucket
- */
-async function initS3Bucket (s3client, bucket) {
-  log.info({ bucket }, 'checking if S3 bucket exists')
-  const exists = await s3client.bucketExists(bucket)
-  if (!exists) {
-    log.info({ bucket }, 'creating S3 bucket')
-    await s3client.makeBucket(bucket)
-    log.info({ bucket }, 'S3 bucket created')
-  } else {
-    log.info({ bucket }, 'S3 bucket already exists')
-  }
-}
+logger.level = logLevelFromEnv()
 
-log.info('initializing databases based on environment variables POSTGRES & POSTGRES_TESTING')
+log.info('initializing the databases of YHUB_POSTGRES_* and TEST_POSTGRES_DATABASE')
 
-const postgresUrl = env.getConf('postgres')
-const postgresTestingUrl = env.getConf('postgres-testing')
-postgresUrl && await init(postgresUrl)
-postgresTestingUrl && await init(postgresTestingUrl)
+const pg = postgresFromEnv()
+await init(pg.url, pg.options)
+// the test suite's database, on the same server
+const testDatabase = env.getConf('test-postgres-database')
+testDatabase && await init(withDatabase(pg.url, testDatabase), pg.options)
 
 // Initialize S3 buckets
-const s3Bucket = env.getConf('S3_YHUB_BUCKET')
-const s3TestBucket = env.getConf('S3_YHUB_TEST_BUCKET')
+const s3Bucket = env.getConf('yhub-s3-bucket')
+const s3TestBucket = env.getConf('test-s3-bucket')
 
 if (s3Bucket) {
   log.info('initializing S3 buckets')
-  const s3client = new S3Client({
-    endPoint: env.ensureConf('S3_ENDPOINT'),
-    port: parseInt(env.ensureConf('S3_PORT'), 10),
-    useSSL: env.ensureConf('S3_SSL') === 'true',
-    accessKey: env.ensureConf('S3_ACCESS_KEY'),
-    secretKey: env.ensureConf('S3_SECRET_KEY')
-  })
-  await initS3Bucket(s3client, s3Bucket)
+  const client = s3ClientConfFromEnv()
+  // the plugin creates its bucket if it doesn't exist
+  await new S3PersistenceV1({ bucket: s3Bucket, client }).init()
   if (s3TestBucket) {
-    await initS3Bucket(s3client, s3TestBucket)
+    await new S3PersistenceV1({ bucket: s3TestBucket, client }).init()
   }
 }
 

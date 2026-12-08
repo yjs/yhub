@@ -255,7 +255,7 @@ different ways, and the difference is large:
   building a document. Used for fan-out and for the nongc document.
 - *document merge* (`new Y.Doc()` → `applyUpdate` × N → `encodeStateAsUpdate`) —
   builds a real in-memory document. Used whenever garbage collection is
-  required, i.e. for the gc document on every compaction (`src/y-utils.js:35-44`).
+  required, i.e. for the gc document on every compaction (`src/y-utils.js:32-41`).
   Much more expensive in both time and peak memory.
 
 Special case worth knowing: `Y.mergeUpdates` returns its input unchanged when
@@ -321,7 +321,7 @@ Two things the grades deliberately do *not* punish:
 | 4 | Write an update | every edit | one buffer copy + one linear scan (`Y.createContentIdsFromUpdate`) + one Redis `XADD`. No document is built (`src/server.js:778-788`) | **B** |
 | 5 | Deliver a batch to one subscriber | every edit on your document | filter by the subscriber's clock and copy the frame, which is merged and encoded once per batch (`batchFrame` in `src/server.js`). Server-side total is this × subscribers, which is what broadcast costs. | **B** |
 | 6 | Deliver an awareness batch to one subscriber | every presence tick | same shape as #5 with a larger constant: every presence update is a script call on Redis and a notification, and the states that changed are copied into one frame per batch, never parsed (`src/redis/awareness.js`) | **B** |
-| 7 | Fetch the persisted document | every sync | one Postgres `SELECT` plus **one S3 GET per uncompacted row**, buffered then concatenated then decoded — several copies (`src/persistence.js:171`, `src/plugins/s3.js:102-106`) | **C** |
+| 7 | Fetch the persisted document | every sync | one Postgres `SELECT` plus **one S3 GET per uncompacted row**, buffered then concatenated then decoded — several copies (`src/persistence.js:171`, `src/plugins/s3.js:199-214`) | **C** |
 | 8 | Compute the state vector | every sync | full linear scan of the document; runs inline below 512 KB, offloads above (`src/compute.js:313-327`). The source comments ~30–40 MB/s — **unverified, and load-bearing** | **C** |
 | 9 | Merge pending updates into the document | every sync **to a document written since its last compaction** — i.e. almost always, for an active document | full binary merge of the whole document plus everything pending. Free if nothing is pending (see the one-update shortcut above) | **C** |
 | 10 | Many clients syncing one document at once | deploys, load-balancer failover, reconnect after a network blip, everyone opening the same document at 09:00 | #7+#8+#9 run **independently per connection with no sharing** (`src/server.js:740-764`). The bytes sent are inherent; the fetch, merge and scan are not — one computation could serve every concurrent joiner of the same document. At 40 MB the constant is enormous | **D** |
@@ -413,10 +413,11 @@ its own, the answer is already visible at a fraction of the effort.
 - **Y1.6] Structured-clone a buffer of size S to a compute worker** (`time`) —
   payloads are sent without transfer (`src/compute.js:286`), so this overhead is
   paid on every offloaded merge and state-vector computation.
-- **Y1.7] Y1.1 and Y1.4 with `USE_Y_NATIVE=1`** (`time`, `memUsed`) — the native
-  yrs merge path exists specifically to benchmark this hot path
-  (`src/y-utils.js:6`, README.md:336-368) and nothing currently exercises it. If
-  it is substantially faster it changes the scaling advice.
+- **Y1.7] Y1.1 and Y1.4 with `useYNative`** (`time`, `memUsed`) — the native yrs
+  merge path exists specifically to benchmark this hot path
+  (`src/y-utils.js:26`, README.md "Run with native merge enabled") and nothing
+  currently exercises it. If it is substantially faster it changes the scaling
+  advice.
 
 ## Y2: What does a connected user cost?
 

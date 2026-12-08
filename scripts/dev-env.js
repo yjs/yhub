@@ -100,9 +100,38 @@ const release = base => {
 }
 
 /**
+ * The variables of earlier releases, and what replaced them. yhub ignores them; `writeEnv` renames
+ * them in `.env`.
+ *
+ * @type {Record<string, string>}
+ */
+const renamedEnv = {
+  REDIS: 'YHUB_REDIS_URL',
+  REDIS_MODE: 'YHUB_REDIS_MODE',
+  REDIS_SENTINEL_NAME: 'YHUB_REDIS_SENTINEL_NAME',
+  REDIS_SENTINEL_PASSWORD: 'YHUB_REDIS_SENTINEL_PASSWORD',
+  REDIS_PREFIX: 'YHUB_REDIS_PREFIX',
+  REDIS_MIN_MESSAGE_LIFETIME: 'YHUB_REDIS_MIN_MESSAGE_LIFETIME',
+  REDIS_TASK_DEBOUNCE: 'YHUB_WORKER_TASK_DEBOUNCE',
+  POSTGRES: 'YHUB_POSTGRES_URL',
+  POSTGRES_TESTING: 'TEST_POSTGRES_DATABASE',
+  S3_ENDPOINT: 'YHUB_S3_ENDPOINT',
+  S3_REGION: 'YHUB_S3_REGION',
+  S3_FORCE_PATH_STYLE: 'YHUB_S3_FORCE_PATH_STYLE',
+  S3_ACCESS_KEY: 'YHUB_S3_ACCESS_KEY',
+  S3_SECRET_KEY: 'YHUB_S3_SECRET_KEY',
+  S3_YHUB_BUCKET: 'YHUB_S3_BUCKET',
+  S3_YHUB_TEST_BUCKET: 'TEST_S3_BUCKET',
+  CORS_ORIGIN: 'YHUB_SERVER_CORS_ORIGIN',
+  LOG_LEVEL: 'YHUB_LOG_LEVEL',
+  SHUTDOWN_DRAIN_MS: 'YHUB_SHUTDOWN_DRAIN_MS',
+  USE_Y_NATIVE: 'YHUB_USE_Y_NATIVE'
+}
+
+/**
  * Rewrite the managed section of `.env`, preserving everything the user put above it. Managed
- * keys are also stripped from the user section, so a stale hand-written `POSTGRES` can never
- * shadow the derived one.
+ * keys are also stripped from the user section, so a stale hand-written `YHUB_POSTGRES_URL` can
+ * never shadow the derived one. A variable of an earlier release is renamed (`renamedEnv`).
  *
  * @param {Array<[string,string|number]>} vars
  */
@@ -110,21 +139,26 @@ const writeEnv = vars => {
   const file = path.join(root, '.env')
   const prev = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : fs.readFileSync(path.join(root, '.env.template'), 'utf8')
   const managedKeys = new Set(vars.map(([k]) => k))
-  const body = prev.split(marker)[0].split('\n').filter(line => !managedKeys.has(line.split('=')[0].trim())).join('\n').trimEnd()
+  const body = prev.split(marker)[0].split('\n').map(line => {
+    const key = line.split('=')[0].trim()
+    if (!line.includes('=') || renamedEnv[key] == null) return line
+    console.log(`.env: renamed ${key} to ${renamedEnv[key]}`)
+    return renamedEnv[key] + line.slice(line.indexOf('='))
+  }).filter(line => !managedKeys.has(line.split('=')[0].trim())).join('\n').trimEnd()
   fs.writeFileSync(file, `${body}\n\n${marker}\n${vars.map(([k, v]) => `${k}=${v}`).join('\n')}\n`)
 }
 
 fs.mkdirSync(claimDir, { recursive: true })
 
 const envFile = path.join(root, '.env')
-const prevMatch = fs.existsSync(envFile) ? fs.readFileSync(envFile, 'utf8').match(/^YHUB_PORT_BASE=(\d+)$/m) : null
+// YHUB_PORT_BASE: its earlier name
+const prevMatch = fs.existsSync(envFile) ? fs.readFileSync(envFile, 'utf8').match(/^(?:DEV|YHUB)_PORT_BASE=(\d+)$/m) : null
 const prevBase = prevMatch ? number.parseInt(prevMatch[1]) : null
 // .env is never trusted on its own - the claim registry decides whether we may keep the block
 const base = (!env.hasParam('--force') && prevBase != null && await tryClaim(prevBase)) ? prevBase : await allocate()
 prevBase != null && prevBase !== base && release(prevBase)
 
 const project = `yhub-${path.basename(root).toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${base}`
-const postgresUrl = `postgres://yhub:yhub@localhost:${base + 1}/yhub`
 // the block is taken: the three nodes of the redis cluster (`npm run test:cluster`) get the same
 // offsets in a range of their own, which no block reaches
 const clusterPorts = [0, 1, 2].map(i => base + 10000 + i)
@@ -134,30 +168,28 @@ const sentinelPorts = [0, 1, 2, 3, 4].map(i => base + 10010 + i)
 const withSentinel = env.hasParam('--sentinel') || env.getConf('test-sentinel') === 'true'
 const profiles = [...(withCluster ? ['--profile', 'cluster'] : []), ...(withSentinel ? ['--profile', 'sentinel'] : [])]
 
+// every port appears once: compose.yaml publishes the containers on the `*_PORT` variables, and
+// yhub adds them to urls that name none
 writeEnv([
-  ['YHUB_PORT_BASE', base],
+  ['DEV_PORT_BASE', base],
   ['COMPOSE_PROJECT_NAME', project],
-  // discrete host ports - consumed by compose.yaml via ${VAR}
-  ['POSTGRES_PORT', base + 1],
-  ['REDIS_PORT', base + 2],
-  ['S3_PORT', base + 3],
-  ['S3_CONSOLE_PORT', base + 4],
-  ['DOCKER_PORT', base + 5],
-  // yhub configuration
+  // only compose.yaml reads these
+  ['DEV_S3_CONSOLE_PORT', base + 4],
+  ['DEV_DOCKER_PORT', base + 5],
+  // yhub
   ['PORT', base],
+  ['YHUB_REDIS_URL', 'redis://localhost'],
+  ['YHUB_REDIS_PORT', base + 2],
+  // the credentials compose.yaml gives the postgres container
+  ['YHUB_POSTGRES_URL', 'postgres://yhub:yhub@localhost/yhub'],
+  ['YHUB_POSTGRES_PORT', base + 1],
+  ['YHUB_S3_ENDPOINT', 'http://localhost'],
+  ['YHUB_S3_PORT', base + 3],
+  // the test suite: its database on the same server, its redis cluster and sentinels
   ['TEST_PORT', base + 8],
-  ['REDIS', `redis://localhost:${base + 2}`],
-  ...clusterPorts.map((port, i) => /** @type {[string, number]} */ ([`REDIS_CLUSTER_PORT_${i}`, port])),
-  // the password is the one compose.yaml gives the nodes
-  ['REDIS_CLUSTER_URL', `redis://:yhub-dev@localhost:${clusterPorts[0]}`],
-  ...sentinelPorts.map((port, i) => /** @type {[string, number]} */ ([`REDIS_SENTINEL_PORT_${i}`, port])),
-  // one of the sentinels, with the password of the nodes - the sentinels have their own
-  ['REDIS_SENTINEL_URL', `redis://:yhub-dev@localhost:${sentinelPorts[2]}`],
-  ['REDIS_SENTINEL_PASSWORD', 'yhub-dev-sentinel'],
-  ['POSTGRES', postgresUrl],
-  ['POSTGRES_TESTING', `${postgresUrl}-testing`],
-  ['S3_ENDPOINT', 'localhost'],
-  ['S3_SSL', 'false']
+  ['TEST_POSTGRES_DATABASE', 'yhub-testing'],
+  ...clusterPorts.map((port, i) => /** @type {[string, number]} */ ([`TEST_REDIS_CLUSTER_PORT_${i}`, port])),
+  ...sentinelPorts.map((port, i) => /** @type {[string, number]} */ ([`TEST_REDIS_SENTINEL_PORT_${i}`, port]))
 ])
 
 /**

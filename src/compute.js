@@ -123,7 +123,8 @@ class ComputeWorker {
     // a thread that exceeds its resourceLimits dies on its own ('error', then 'exit' below).
     // Without them, every thread may grow to the main thread's heap limit - together they can
     // outgrow the container, whose OOM killer then ends the whole process
-    this.worker = new Worker(workerUrl, { execArgv: [], resourceLimits: pool.resourceLimits })
+    // the thread reads no environment: it gets the log level the main thread has now
+    this.worker = new Worker(workerUrl, { execArgv: [], resourceLimits: pool.resourceLimits, workerData: { logLevel: logger.level, useYNative: pool.useYNative } })
     this.isComputing = false
     this.isDead = false
     /**
@@ -241,13 +242,15 @@ const drain = (pool) => {
 
 /**
  * @param {import('./types.js').YHubConfig['computePool']} [opts]
+ * @param {boolean} [useYNative] merge with the native yrs binding (the config's `useYNative`)
  */
-export const createComputePool = (opts = {}) => {
+export const createComputePool = (opts = {}, useYNative = false) => {
+  useYNative && log.warn('using experimental y-native')
   // V8 applies these flags to every thread of the process, over the thread's own limit
   if (opts.resourceLimits?.maxOldGenerationSizeMb != null && [...process.execArgv, process.env.NODE_OPTIONS ?? ''].some(arg => /--max[-_](old[-_]space|heap)[-_]size/.test(arg))) {
     log.warn({ maxOldGenerationSizeMb: opts.resourceLimits.maxOldGenerationSizeMb }, 'computePool.resourceLimits.maxOldGenerationSizeMb has no effect: the process runs with --max-old-space-size or --max-heap-size')
   }
-  return new ComputePool(opts.maxThreads ?? math.max(1, cpus().length - 1), opts.maxQueue ?? Infinity, opts.taskTimeout ?? 30 * 60 * 1000, opts.resourceLimits)
+  return new ComputePool(opts.maxThreads ?? math.max(1, cpus().length - 1), opts.maxQueue ?? Infinity, opts.taskTimeout ?? 30 * 60 * 1000, opts.resourceLimits, useYNative)
 }
 
 class ComputePool {
@@ -256,12 +259,14 @@ class ComputePool {
    * @param {number} maxQueue tasks that may wait for a thread; `run` rejects any further task
    * @param {number} taskTimeout ms after which a running task's worker thread is killed, and a queued task is rejected
    * @param {import('node:worker_threads').ResourceLimits} [resourceLimits] of each worker thread
+   * @param {boolean} [useYNative] merge with the native yrs binding
    */
-  constructor (maxThreads, maxQueue, taskTimeout, resourceLimits) {
+  constructor (maxThreads, maxQueue, taskTimeout, resourceLimits, useYNative = false) {
     this.maxThreads = maxThreads
     this.maxQueue = maxQueue
     this.taskTimeout = taskTimeout
     this.resourceLimits = resourceLimits
+    this.useYNative = useYNative
     /**
      * @type {Array<ComputeWorker>}
      */
@@ -340,7 +345,7 @@ class ComputePool {
       totalSize += updates[i].byteLength
     }
     if (totalSize <= 5120 || updates.length <= 1) {
-      return promise.resolveWith(mergeUpdates(gc, updates, prune))
+      return promise.resolveWith(mergeUpdates(gc, updates, prune, this.useYNative))
     }
     return this.run({ type: 'mergeUpdates', gc, updates, prune }, [], logContext)
   }

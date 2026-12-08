@@ -1,6 +1,6 @@
 import * as fs from 'node:fs'
-import { Transform } from 'node:stream'
 import { monitorEventLoopDelay } from 'node:perf_hooks'
+import { PutObjectCommand, CreateMultipartUploadCommand, UploadPartCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3'
 
 /**
  * Metric collection.
@@ -43,40 +43,29 @@ export const resetPeakRss = () => {
 export const createS3Counters = () => ({ gets: 0, puts: 0, deletes: 0, getBytes: 0, putBytes: 0 })
 
 /**
- * Wrap the minio client of an `S3PersistenceV1` instance so every operation is
- * counted, including the one retry each call site performs.
+ * Wrap the S3 client of an `S3PersistenceV1` instance so every stored, fetched
+ * and deleted object is counted. A multipart upload counts as one put. The
+ * SDK's retries happen inside `send` and are not counted.
  *
  * @param {any} plugin
  * @param {ReturnType<createS3Counters>} counters
  */
 export const countS3Ops = (plugin, counters) => {
   const client = plugin.s3client
-  const put = client.putObject.bind(client)
-  const get = client.getObject.bind(client)
-  const del = client.removeObject.bind(client)
-  /** @param {any[]} args */
-  client.putObject = (...args) => {
-    counters.puts++
-    // putObject(bucket, path, stream, size) — the caller passes a Readable, so
-    // the size argument is the only reliable byte count
-    counters.putBytes += typeof args[3] === 'number' ? args[3] : 0
-    return put(...args)
-  }
-  /** @param {any[]} args */
-  client.getObject = async (...args) => {
-    counters.gets++
-    const stream = await get(...args)
-    // count through a Transform rather than a 'data' listener: a listener would
-    // put the stream into flowing mode and race the caller's `for await`
-    const counting = new Transform({
-      transform (chunk, _enc, cb) { counters.getBytes += chunk.length; cb(null, chunk) }
-    })
-    return stream.pipe(counting)
-  }
-  /** @param {any[]} args */
-  client.removeObject = (...args) => {
-    counters.deletes++
-    return del(...args)
+  const send = client.send.bind(client)
+  /**
+   * @param {any} command
+   * @param {any[]} args
+   */
+  client.send = async (command, ...args) => {
+    if (command instanceof PutObjectCommand || command instanceof CreateMultipartUploadCommand) counters.puts++
+    // the plugin always sends a Uint8Array
+    if (command instanceof PutObjectCommand || command instanceof UploadPartCommand) counters.putBytes += /** @type {Uint8Array} */ (command.input.Body).length
+    if (command instanceof GetObjectCommand) counters.gets++
+    if (command instanceof DeleteObjectCommand) counters.deletes++
+    const res = await send(command, ...args)
+    if (command instanceof GetObjectCommand) counters.getBytes += res.ContentLength ?? 0
+    return res
   }
   return plugin
 }

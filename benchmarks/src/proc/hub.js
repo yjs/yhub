@@ -2,6 +2,7 @@ import { createYHub, logger } from '../../../src/index.js'
 import { S3PersistenceV1 } from '../../../src/plugins/s3.js'
 import { createAuthPlugin } from '../../../src/auth.js'
 import { createChildMetrics, createS3Counters, countS3Ops } from '../metrics.js'
+import { redisFromEnv, postgresFromEnv, s3ClientConfFromEnv } from '../../../bin/env-conf.js'
 
 /**
  * Child process running one y/hub role.
@@ -31,7 +32,10 @@ const documentGrant = { type: 'permissions:document:v1', ydoc: 'cru-', awareness
 logger.level = process.env.BENCH_DEBUG ? 'debug' : 'silent'
 
 const s3 = createS3Counters()
-const persistence = countS3Ops(new S3PersistenceV1(settings.dbs.s3), s3)
+// the connections come from the environment this process inherited, not from its argv
+const persistence = countS3Ops(new S3PersistenceV1({ ...settings.dbs.s3, client: s3ClientConfFromEnv() }), s3)
+const redis = redisFromEnv()
+const pg = postgresFromEnv()
 
 /**
  * `compacted`: the task persisted the document. One that did not only trimmed its stream.
@@ -54,12 +58,13 @@ const compactions = []
 
 const yhub = await createYHub({
   redis: {
-    url: settings.dbs.redis,
+    url: /** @type {string} */ (redis.url),
+    clientOptions: redis.clientOptions,
     prefix: settings.dbs.redisPrefix,
-    taskDebounce: settings.hub.taskDebounce,
     cacheTtl: settings.hub.cacheTtl
   },
-  postgres: settings.dbs.postgres,
+  postgres: pg.url,
+  postgresOptions: pg.options,
   persistence: [persistence],
   computePool: { maxThreads: settings.hub.computePoolSize ?? undefined },
   auth: createAuthPlugin({
@@ -74,6 +79,7 @@ const yhub = await createYHub({
   worker: settings.role === 'worker'
     ? {
         taskConcurrency: settings.hub.taskConcurrency,
+        taskDebounce: settings.hub.taskDebounce,
         events: {
           // Sizes are reported as their own stream, without the docRef — every
           // benchmark that reads them compacts one document at a time.

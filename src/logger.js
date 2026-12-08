@@ -1,7 +1,11 @@
 import pino from 'pino'
-import * as env from 'lib0/environment'
 
-export const logger = pino({ name: 'yhub', level: env.getConf('log-level') || 'info' })
+/**
+ * yhub's logger. The library reads no environment variable: set `logger.level` to change the
+ * level (the bin scripts set it from `YHUB_LOG_LEVEL`). The compute threads take the level it has
+ * when they start.
+ */
+export const logger = pino({ name: 'yhub', level: 'info' })
 
 /**
  * Describe a connection url for a log line: the parts that identify the endpoint, never the

@@ -70,21 +70,20 @@ jobs:
       - name: Create .env
         run: |
           cat > .env << 'EOF'
-          REDIS=redis://localhost:6379
-          REDIS_PREFIX=yhub-ci
-          S3_ENDPOINT=localhost
-          S3_PORT=9000
-          S3_SSL=false
-          S3_ACCESS_KEY=yhub-dev-access-key
-          S3_SECRET_KEY=yhub-dev-secret-key
-          S3_YHUB_BUCKET=yhub
-          S3_YHUB_TEST_BUCKET=yhub-testing
-          REDIS_CLUSTER_URL=redis://:yhub-dev@localhost:7000
-          REDIS_SENTINEL_URL=redis://:yhub-dev@localhost:7012
-          REDIS_SENTINEL_PASSWORD=yhub-dev-sentinel
-          POSTGRES=postgres://yhub:yhub@localhost:5432/yhub
-          POSTGRES_TESTING=postgres://yhub:yhub@localhost:5432/yhub-testing
-          LOG_LEVEL=info
+          YHUB_REDIS_URL=redis://localhost:6379
+          YHUB_REDIS_PREFIX=yhub-ci
+          YHUB_S3_ENDPOINT=http://localhost:9000
+          YHUB_S3_ACCESS_KEY=yhub-dev-access-key
+          YHUB_S3_SECRET_KEY=yhub-dev-secret-key
+          YHUB_S3_BUCKET=yhub
+          YHUB_POSTGRES_URL=postgres://localhost:5432/yhub
+          YHUB_POSTGRES_USERNAME=yhub
+          YHUB_POSTGRES_PASSWORD=yhub
+          YHUB_LOG_LEVEL=info
+          TEST_POSTGRES_DATABASE=yhub-testing
+          TEST_S3_BUCKET=yhub-testing
+          TEST_REDIS_CLUSTER_PORT_0=7000
+          TEST_REDIS_SENTINEL_PORT_2=7012
           EOF
 
       - name: Start the redis cluster

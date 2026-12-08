@@ -5,10 +5,11 @@ import { WebsocketProvider } from '@y/websocket'
 import * as t from 'lib0/testing' // eslint-disable-line
 import * as promise from 'lib0/promise'
 import * as s from 'lib0/schema'
-import { createYHub, createAuthPlugin, apiError, createApiEndpoint, encodedAny } from '@y/hub'
+import { createYHub, createAuthPlugin, apiError, createApiEndpoint, encodedAny, logger } from '@y/hub'
 import * as buffer from 'lib0/buffer'
 import * as number from 'lib0/number'
 import { S3PersistenceV1 } from '@y/hub/plugins/s3'
+import { redisFromEnv, redisCredentials, postgresFromEnv, withDatabase, s3ClientConfFromEnv, logLevelFromEnv } from '../bin/env-conf.js'
 import postgres from 'postgres'
 import { createClient } from 'redis'
 import * as object from 'lib0/object'
@@ -17,11 +18,20 @@ import { group as taskGroup } from '../src/redis/org-tasks.js'
 import { createBranchPermissions, createOrgPermissions, createGlobalPermissions } from '../src/permissions.js'
 import * as protocol from '../src/protocol.js'
 
+logger.level = logLevelFromEnv()
+
 // Clean up test data. Nothing here creates the schema - the databases are expected to be
 // initialized with `npm run dev:up`, exactly like a deployment. The tombstone table matters
 // as much as the document table: document ids are deterministic per test, so a tombstone left behind
 // by one run would 404 that docid on every later run, restarts included.
-const sql = postgres(env.ensureConf('postgres-testing'))
+const pg = postgresFromEnv()
+/**
+ * The suite's postgres: a database of its own, `TEST_POSTGRES_DATABASE`, on the server of
+ * `YHUB_POSTGRES_*` - the suite never touches the dev data.
+ */
+export const postgresUrl = withDatabase(pg.url, env.ensureConf('test-postgres-database'))
+export const postgresOptions = pg.options
+const sql = postgres(postgresUrl, postgresOptions)
 for (const table of ['yhub_ydoc_v1', 'yhub_ydoc_tombstones_v1', 'yhub_ydoc_versions_v1']) {
   await sql`DELETE from ${sql(table)}`
 }
@@ -37,13 +47,26 @@ const yhubPort = number.parseInt(env.getConf('test-port') || '4424')
 export const mode = env.getConf('test-cluster') === 'true' ? 'cluster' : (env.getConf('test-sentinel') === 'true' ? 'sentinel' : 'standalone')
 
 /**
- * The redis the suite runs against: `REDIS`, or what `npm run dev:up -- --cluster` and
- * `-- --sentinel` start - a node of the cluster, a sentinel.
+ * The passwords that compose.yaml gives the redis nodes of the cluster and of the sentinels'
+ * master, and the one of the sentinels themselves.
  */
-export const redisUrl = mode === 'cluster' ? env.ensureConf('redis-cluster-url') : (mode === 'sentinel' ? env.ensureConf('redis-sentinel-url') : env.ensureConf('redis'))
+const nodePassword = 'yhub-dev'
+const sentinelPassword = 'yhub-dev-sentinel'
+
+const redis = mode === 'standalone'
+  ? redisFromEnv()
+  : { url: `redis://localhost:${env.ensureConf(mode === 'cluster' ? 'test-redis-cluster-port-0' : 'test-redis-sentinel-port-2')}`, clientOptions: { credentialsProvider: redisCredentials(undefined, nodePassword) } }
 
 /**
- * `redisUrl` with another port: the same credentials, at an address of the same host.
+ * The redis the suite runs against: `YHUB_REDIS_*`, or what `npm run dev:up -- --cluster` and
+ * `-- --sentinel` start - a node of the cluster, a sentinel. Without credentials: they are in
+ * `redisClientOptions`.
+ */
+export const redisUrl = /** @type {string} */ (redis.url)
+export const redisClientOptions = redis.clientOptions
+
+/**
+ * `redisUrl` with another port: an address of the same host.
  *
  * @param {number} port
  */
@@ -54,11 +77,21 @@ export const redisUrlWithPort = port => {
 }
 
 /**
- * The name of the master in the configuration of the suite's sentinels (see compose.yaml), and
- * the password they ask for - the one in `redisUrl` is that of the redis nodes.
+ * The name of the master in the configuration of the suite's sentinels (see compose.yaml).
  */
 export const sentinelName = 'yhub'
-const sentinelPassword = mode === 'sentinel' ? env.ensureConf('redis-sentinel-password') : undefined
+
+/**
+ * The `YHUB_REDIS_*` variables of a `bin/` process that uses the suite's redis. The url names the
+ * port: an inherited `YHUB_REDIS_PORT` would name the standalone node.
+ */
+export const redisEnv = {
+  YHUB_REDIS_URL: redisUrl,
+  YHUB_REDIS_PORT: '',
+  YHUB_REDIS_MODE: mode,
+  ...(mode === 'standalone' ? {} : { YHUB_REDIS_PASSWORD: nodePassword }),
+  ...(mode === 'sentinel' ? { YHUB_REDIS_SENTINEL_NAME: sentinelName, YHUB_REDIS_SENTINEL_PASSWORD: sentinelPassword } : {})
+}
 
 /**
  * Port for an additional test hub. Every test that spins up its own hub must use a distinct
@@ -204,12 +237,13 @@ const globalGrant = createGlobalPermissions({ endpoint: { '*': 'crud' } })
 export const yhub = await createYHub({
   redis: {
     url: redisUrl,
-    ...(mode === 'sentinel' ? { mode, sentinelName, sentinelOptions: { sentinelClientOptions: { password: sentinelPassword } } } : { mode }),
+    clientOptions: redisClientOptions,
+    ...(mode === 'sentinel' ? { mode, sentinelName, sentinelOptions: { sentinelClientOptions: { credentialsProvider: redisCredentials(undefined, sentinelPassword) } } } : { mode }),
     prefix: 'yhub:testing',
-    taskDebounce: 1000,
     minMessageLifetime: 3000
   },
-  postgres: env.ensureConf('postgres-testing'),
+  postgres: postgresUrl,
+  postgresOptions,
   auth: createAuthPlugin({
     // pick a "unique" userid
     authenticate: async () => ({ userid: 'user1' }),
@@ -223,12 +257,8 @@ export const yhub = await createYHub({
   }),
   persistence: [
     new S3PersistenceV1({
-      bucket: env.ensureConf('S3_YHUB_TEST_BUCKET'),
-      endPoint: env.ensureConf('S3_ENDPOINT'),
-      port: parseInt(env.ensureConf('S3_PORT'), 10),
-      useSSL: env.ensureConf('S3_SSL') === 'true',
-      accessKey: env.ensureConf('S3_ACCESS_KEY'),
-      secretKey: env.ensureConf('S3_SECRET_KEY'),
+      bucket: env.ensureConf('test-s3-bucket'),
+      client: s3ClientConfFromEnv(),
       // 'main' only, so the delete suite's branch tests exercise the inline-postgres fallback
       branches: ['main']
     })
@@ -240,7 +270,8 @@ export const yhub = await createYHub({
     api: testApiSpecs
   },
   worker: {
-    taskConcurrency: 500
+    taskConcurrency: 500,
+    taskDebounce: 1000
   }
 })
 

@@ -186,54 +186,33 @@ Updates stored in PostgreSQL reference S3 objects:
 
 ## Configuration
 
-All features are configurable using environment variables. For local development,
-run `npm run dev:env` - it creates a `.env` from `.env.template` and fills in the
-connection details for a dev environment that is unique to your checkout (see
-[Local Development](#local-development)).
+The bin scripts (`bin/yhub.js`, `bin/server.js`, `bin/worker.js`) and the docker images are
+configured with environment variables, or the equivalent `--kebab-case` cli parameters.
+[`.env.template`](./.env.template) lists every one of them. The library reads none:
+`createYHub(conf)` takes everything from its config object, and the log level is the exported
+`logger.level` (`import { logger } from '@y/hub'`). For local development, `npm run dev:env` creates
+a `.env` from `.env.template` and fills in the connection details of a dev environment that is
+unique to your checkout (see [Local Development](#local-development)).
 
-### Required Settings
+A variable is named after the part of yhub it configures: `YHUB_*` for what the server and the
+worker share, `YHUB_SERVER_*` for the server (`YHUB_SERVER_WS_*` for its websocket messages), and
+`YHUB_WORKER_*` for the worker. The server listens on `PORT`.
 
-```bash
-# Redis connection
-REDIS=redis://localhost:6379
-REDIS_PREFIX=yhub                 # Prefix for all Redis keys
-# REDIS_MODE=cluster              # REDIS names one node of a Redis Cluster, or several (comma-separated)
-# REDIS_MODE=sentinel             # REDIS names one sentinel, or several, with REDIS_SENTINEL_NAME=<master name>
-
-# S3 storage (any S3-compatible store)
-S3_ENDPOINT=localhost
-S3_PORT=9000                      # locally: allocated by `npm run dev:env`
-S3_SSL=false
-S3_ACCESS_KEY=yhub-dev-access-key
-S3_SECRET_KEY=yhub-dev-secret-key
-S3_YHUB_BUCKET=yhub               # Bucket for document storage
-
-# PostgreSQL connection
-POSTGRES=postgres://user:pass@localhost:5432/yhub
-```
-
-### Optional Settings
+We recommend one url per connection (`YHUB_REDIS_URL`, `YHUB_POSTGRES_URL`, `YHUB_S3_ENDPOINT`),
+with the host, the port and the credentials in it. A url without a port takes it from `…_PORT`.
+Without a url, `…_HOST`, `…_PORT`, `…_USERNAME` and `…_PASSWORD` make one. A part that disagrees
+with the url stops yhub. The credentials never stay in the url, so the url that yhub logs carries
+none.
 
 ```bash
-# Server port
+YHUB_REDIS_URL=redis://localhost:6379
+YHUB_POSTGRES_URL=postgres://yhub:secret@localhost:5432/yhub
+YHUB_S3_ENDPOINT=http://localhost:9000 # unset for AWS S3
+YHUB_S3_ACCESS_KEY=yhub-dev-access-key
+YHUB_S3_SECRET_KEY=yhub-dev-secret-key
+YHUB_S3_BUCKET=yhub                    # S3 persistence is off while unset
 PORT=4400
-
-# Origin(s) allowed to call the api from a browser. Comma-separated for an allowlist (wildcards
-# like https://*.example.com included), '*' for every origin. While unset, cross-origin browser
-# access is closed; same-origin pages and non-browser clients always work.
-CORS_ORIGIN=https://app.example.com,https://admin.example.com
-
-# Testing database and websocket port (for running tests)
-POSTGRES_TESTING=postgres://user:pass@localhost:5432/yhub-testing
-S3_YHUB_TEST_BUCKET=yhub-testing
-TEST_PORT=4424
-
-# Logging: trace | debug | info | warn | error | fatal | silent
-LOG_LEVEL=info
-
-# Expert settings
-REDIS_MIN_MESSAGE_LIFETIME=60000  # Minimum message lifetime in Redis (ms), at least 20000
-REDIS_TASK_DEBOUNCE=10000         # Worker task debounce time (ms)
+# YHUB_SERVER_CORS_ORIGIN=https://app.example.com
 ```
 
 ## Integration Guide
@@ -424,14 +403,14 @@ y/hub is designed for horizontal scaling:
    whose oldest task waited longest and claims tasks from that org's queue, and
    it renews the lease of the tasks it is running so that a long compaction is
    not picked up twice. A task whose worker dies is claimed again within twice
-   `redis.taskDebounce`, so a task may run more than once — compaction results
+   `worker.taskDebounce`, so a task may run more than once — compaction results
    are idempotent.
 
-3. **Redis Cluster**: Set `redis.mode: 'cluster'` (`REDIS_MODE=cluster`). An org's keys
+3. **Redis Cluster**: Set `redis.mode: 'cluster'` (`YHUB_REDIS_MODE=cluster`). An org's keys
    live in one slot, so the orgs spread over the shards. See
    [DEPLOYMENT.md](./DEPLOYMENT.md#redis-cluster).
 
-   **Redis Sentinel**: Set `redis.mode: 'sentinel'` (`REDIS_MODE=sentinel`) for one
+   **Redis Sentinel**: Set `redis.mode: 'sentinel'` (`YHUB_REDIS_MODE=sentinel`) for one
    primary with replicas that sentinels watch. See
    [DEPLOYMENT.md](./DEPLOYMENT.md#redis-sentinel).
 
@@ -482,21 +461,19 @@ When the flag is off, behavior is unchanged — `mergeUpdates` resolves to
 
 ### Run with native merge enabled
 
-After the standard setup (see the **Integration Guide** above), set
-`USE_Y_NATIVE=1` in your environment (or pass `--use-y-native` on the CLI):
+Set `useYNative: true` in the config. Server and worker each read their own config; set it for
+both processes if you want native merges everywhere.
 
-```bash
-# one-off
-USE_Y_NATIVE=1 node --env-file .env ./bin/yhub.js
-
-# or in your .env (or .env.testing)
-echo 'USE_Y_NATIVE=1' >> .env
-npm run start:server
+```javascript
+const yhub = await createYHub({ ...conf, useYNative: true })
 ```
 
-The flag is read via `lib0/environment.hasConf`, so both `USE_Y_NATIVE=…` and
-`--use-y-native` work. Server and worker each evaluate the flag independently;
-set it for both processes if you want native merges everywhere.
+The bin scripts (`bin/yhub.js`, `bin/server.js`, `bin/worker.js`) set it from
+`YHUB_USE_Y_NATIVE=1` (or `--yhub-use-y-native 1` on the CLI):
+
+```bash
+YHUB_USE_Y_NATIVE=1 node --env-file .env ./bin/yhub.js
+```
 
 # Quick Start (standalone Docker)
 
@@ -514,13 +491,13 @@ across restarts, mount a volume:
 docker run -p 4400:4400 -v yhub-data:/data ghcr.io/yjs/yhub/standalone:latest
 ```
 
-To let a browser app served from a different origin connect, set `CORS_ORIGIN`:
+To let a browser app served from a different origin connect, set `YHUB_SERVER_CORS_ORIGIN`:
 
 ```bash
-docker run -p 4400:4400 -e CORS_ORIGIN=https://app.example.com ghcr.io/yjs/yhub/standalone:latest
+docker run -p 4400:4400 -e YHUB_SERVER_CORS_ORIGIN=https://app.example.com ghcr.io/yjs/yhub/standalone:latest
 ```
 
-While `CORS_ORIGIN` is unset, cross-origin browser access is closed; same-origin
+While `YHUB_SERVER_CORS_ORIGIN` is unset, cross-origin browser access is closed; same-origin
 pages and non-browser clients always work. A comma-separated value becomes an
 allowlist (wildcards like `https://*.example.com` included), and `'*'` opens the
 api to every origin — fine for local evaluation, and the server logs a warning.
@@ -555,7 +532,7 @@ one process. Provisioning is handled by `scripts/dev-env.js`, which
 Because every checkout gets its own ports, its own containers and its own volumes,
 several git worktrees can run their servers and test suites simultaneously without
 sharing any state. Everything you write *above* the managed marker in `.env` -
-credentials, `REDIS_PREFIX`, `LOG_LEVEL` - is preserved when the ports are
+the S3 keys, `YHUB_REDIS_PREFIX`, `YHUB_LOG_LEVEL` - is preserved when the ports are
 regenerated.
 
 ```sh
@@ -588,8 +565,9 @@ docker compose --profile app up
 
 ### S3 Persistence (`S3PersistenceV1`)
 
-Stores document blobs in any S3-compatible object store (AWS S3, Cloudflare R2, RustFS, etc.).
-Objects larger than 5 MB are uploaded using S3 multipart upload.
+Stores document blobs in any S3-compatible object store (AWS S3, Cloudflare R2, RustFS, etc.)
+through [`@aws-sdk/client-s3`](https://www.npmjs.com/package/@aws-sdk/client-s3). Objects larger
+than 5 MB are uploaded using S3 multipart upload, in parts of 5 MB.
 
 **Usage**
 
@@ -605,23 +583,47 @@ const yhub = await createYHub({
   postgres: 'postgres://user:pass@localhost:5432/yhub',
   persistence: [
     new S3PersistenceV1({
-      bucket:    'yhub',
-      endPoint:  'localhost',
-      port:      9000,
-      useSSL:    false,
-      accessKey: 'yhub-dev-access-key',
-      secretKey: 'yhub-dev-secret-key',
-      // enable: false,       // stop persisting new assets, keep serving existing ones (default: true)
-      // branches: ['main'],  // offload only the listed branches (default: every branch)
+      bucket: 'yhub',
+      // the S3ClientConfig of @aws-sdk/client-s3, passed to `new S3Client(...)`
+      client: {
+        endpoint: 'http://localhost:9000',  // leave out for AWS S3, and set `region` instead
+        credentials: { accessKeyId: 'yhub-dev-access-key', secretAccessKey: 'yhub-dev-secret-key' }
+        // maxAttempts: 3,                         // the SDK's retries of a transient failure (default: 3)
+        // requestHandler: { socketTimeout: 60000 } // ms a request's socket may stay silent, 0 disables (yhub's default: 60000)
+      },
+      // enable: false,          // stop persisting new assets, keep serving existing ones (default: true)
+      // branches: ['main'],     // offload only the listed branches (default: every branch)
       // deleteVersions: false,  // versioned buckets: only place delete markers (default: erase versions)
-      // retryDelay: 1000,       // ms to wait before retrying a transient failure (default: 1000)
       // deleteDelay: 10000,     // ms to defer an erase, keep >= 10000 (default: 10000)
-      // requestTimeout: 60000,  // ms a request's socket may stay silent before it is aborted, 0 disables (default: 60000)
     })
   ],
   server: { /* ... */ },
 })
 ```
+
+`client` is the
+[`S3ClientConfig`](https://docs.aws.amazon.com/AWSJavaScriptSDK/v3/latest/client/s3/) of the AWS
+SDK and takes everything it takes. What it leaves out the SDK resolves as usual: the region from
+`AWS_REGION`, the endpoint from `AWS_ENDPOINT_URL_S3`, the credentials from its default chain
+(environment, profiles, IAM roles). A store that does not support the checksums the SDK sends by
+default takes `requestChecksumCalculation: 'WHEN_REQUIRED'` and
+`responseChecksumValidation: 'WHEN_REQUIRED'`.
+
+For AWS S3 the region picks the endpoint, so the SDK needs it: `region` or `AWS_REGION`. Another
+store only finds the region in the request signature, and nearly every one accepts `us-east-1`, the
+region minio's client and most tools sign with when none is configured. So when `endpoint` is the
+url of a store other than AWS S3, `region` defaults to `us-east-1` — `AWS_REGION` is not consulted
+there, it describes AWS (EKS sets it in every pod). Set `region` for a store that checks it: Garage
+expects its `s3_region` (`garage` by default), a MinIO with a configured site region expects that.
+
+`forcePathStyle` chooses how a request names the bucket: in the path
+(`https://store.example.com/yhub/key`) or in the host name (`https://yhub.store.example.com/key`).
+AWS S3 does the latter by default; most other stores (RustFS, MinIO, Ceph, Garage) answer only the
+former unless every bucket gets a dns entry. Like minio's client, the plugin therefore defaults
+`forcePathStyle` to `true` when `endpoint` is a url of a store other than AWS S3 (a host outside
+`amazonaws.com`), and leaves the SDK's `false` otherwise. A configured `forcePathStyle` wins — set
+`false` for a store that wants host names, e.g. Alibaba OSS. An endpoint the SDK reads from
+`AWS_ENDPOINT_URL_S3` is not seen by the plugin: set `forcePathStyle` with it.
 
 The optional `branches` option restricts which branches are offloaded to S3: `true` (the
 default) offloads every branch, an array offloads only the listed ones. Assets on branches
@@ -642,20 +644,24 @@ deleted; expire them with lifecycle rules. Note that yhub drops its PostgreSQL r
 either way — `deleteVersions: false` preserves raw blobs for manual recovery (e.g. re-import via
 `unsafePersistDoc`), not live documents.
 
-Every S3 call — store, retrieve, and delete — is retried once if it fails with a transient error
-(a dropped keepalive connection, a momentary timeout, `503`/`429`), which matters most for the
-deferred delete: nothing observes its result, so a failure there would orphan the object in the
-bucket. `retryDelay` is the pause before that second attempt, in milliseconds (default `1000`),
-giving a dead socket time to be discarded before it is reused. Anything that is not transient is
-never retried.
+Every S3 request — store, retrieve, and delete — is retried by the SDK if it fails with a
+transient error (a dropped keepalive connection, a timeout, `500`/`502`/`503`/`504`, throttling
+such as `429` or `SlowDown`), which matters most for the deferred delete: nothing observes its
+result, so a failure there would orphan the object in the bucket. `client.maxAttempts` (default
+`3`) and `client.retryStrategy` configure this. Anything that is not transient is never retried.
+The SDK's retries end when the response begins: a download that breaks off after that is fetched
+once more by the plugin, which logs a warning naming the object. Every failure the plugin gives up
+on is logged with the object's key before the caller sees it.
 
 A store that accepts a request but stops answering would otherwise hold it forever — and with it
-the compaction or the initial sync that needs it. `requestTimeout` (default `60000`) aborts a
-request whose socket sends or receives nothing for that many milliseconds, with `ETIMEDOUT`:
-transient, so it is retried once like above. It bounds inactivity, not the total duration — an
-upload or download that keeps making progress is never cut off, and S3 keeps a long
-CompleteMultipartUpload alive by sending whitespace. Idle keepalive sockets are closed after the
-same time. `0` disables the timeout.
+the compaction or the initial sync that needs it. The SDK's `requestHandler.socketTimeout` aborts
+a request whose socket sends or receives nothing for that many milliseconds, with a
+`TimeoutError`: transient, so it is retried like above. The SDK has no such timeout by default,
+yhub sets `60000` unless `client.requestHandler` is a handler instance. It bounds inactivity, not
+the total duration — an upload or download that keeps making progress is never cut off, and S3
+keeps a long CompleteMultipartUpload alive by sending whitespace. `0` disables the timeout.
+Connecting is bounded by `requestHandler.connectionTimeout` (by default only by the operating
+system).
 
 Separately, `delete` does not erase the object immediately: it waits `deleteDelay` milliseconds
 (default `10000`) so that a reader which already resolved the reference can still fetch the bytes.
@@ -664,9 +670,11 @@ that was legitimately handed a reference then fails to retrieve the document. Lo
 for tests, which set `0` to run the deferred path immediately. Raising it is safe — it only widens
 the window in which a deleted object is still billable.
 
-The environment variables `S3_ENDPOINT`, `S3_PORT`, `S3_SSL`, `S3_ACCESS_KEY`,
-`S3_SECRET_KEY`, and `S3_YHUB_BUCKET` are mapped to these fields by the default
-configuration loader.
+The default configuration loader maps the environment variables `YHUB_S3_ENDPOINT` (or
+`YHUB_S3_HOST` and `YHUB_S3_PORT`), `YHUB_S3_REGION`, `YHUB_S3_FORCE_PATH_STYLE` (`true` or
+`false`), `YHUB_S3_ACCESS_KEY` and `YHUB_S3_SECRET_KEY` to `client` (`endpoint`, `region`,
+`forcePathStyle`, `credentials`), and `YHUB_S3_BUCKET` to `bucket` - see
+[`.env.template`](./.env.template). An unset variable leaves its field to the defaults above.
 
 **Required IAM permissions**
 
@@ -678,9 +686,7 @@ configuration loader.
 | `s3:PutObject` | Always |
 | `s3:DeleteObject` | Always |
 | `s3:DeleteObjectVersion` | Versioned buckets (with `deleteVersions`, the default) |
-| `s3:ListBucketMultipartUploads` | Objects > 5 MB |
-| `s3:ListMultipartUploadParts` | Objects > 5 MB |
-| `s3:AbortMultipartUpload` | Objects > 5 MB |
+| `s3:AbortMultipartUpload` | Objects > 5 MB (to clean up an upload that failed) |
 
 Minimal AWS IAM policy example:
 
@@ -697,8 +703,6 @@ Minimal AWS IAM policy example:
         "s3:PutObject",
         "s3:DeleteObject",
         "s3:DeleteObjectVersion",
-        "s3:ListBucketMultipartUploads",
-        "s3:ListMultipartUploadParts",
         "s3:AbortMultipartUpload"
       ],
       "Resource": [

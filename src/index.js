@@ -91,7 +91,7 @@ export class YHub {
      * @type {Conf['server'] extends null ? null : server.YHubServer}
      */
     this.server = /** @type {any} */ (null)
-    this.computePool = createComputePool(conf.computePool)
+    this.computePool = createComputePool(conf.computePool, conf.useYNative)
     /**
      * @type {worker.WorkerContext}
      */
@@ -138,7 +138,7 @@ export class YHub {
   /**
    * Stop claiming tasks. The running tasks keep their lease for up to `drainMs`; resolves once
    * they finished or `drainMs` elapsed. A task still running then is no longer renewed - it goes
-   * stale and is reclaimed by another worker after `redis.taskDebounce`.
+   * stale and is reclaimed by another worker after `worker.taskDebounce`.
    *
    * @param {object} [opts]
    * @param {number} [opts.drainMs] (default: 0)
@@ -158,7 +158,7 @@ export class YHub {
    * `wsCloseDraining` (4503, transient: clients reconnect elsewhere) and waits up to `drainMs`
    * for the clients to acknowledge. Then the compute pool, the redis clients and the postgres
    * pool are closed. A task still running at that point fails and is reclaimed by another worker
-   * after `redis.taskDebounce`.
+   * after `worker.taskDebounce`.
    *
    * Idempotent: later calls return the promise of the first one.
    *

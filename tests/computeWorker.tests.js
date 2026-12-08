@@ -650,6 +650,8 @@ export const testWorkerResourceLimits = async _tc => {
     const child = spawn(process.execPath, [...execArgv, '--input-type=module', '-e', `
       import * as Y from '@y/y'
       import { createComputePool } from '${new URL('../src/compute.js', import.meta.url)}'
+      import { logger } from '${new URL('../src/logger.js', import.meta.url)}'
+      logger.level = 'warn'
       // inserting at the front never extends the previous item, so the document has n items -
       // each an object on the worker's heap during a gc merge
       const build = n => {
@@ -669,7 +671,7 @@ export const testWorkerResourceLimits = async _tc => {
       Y.applyUpdate(doc, await pool.mergeUpdates(true, [small, small]))
       process.stdout.write(JSON.stringify({ code: err?.code ?? null, stats, recovered: doc.get('test').toString().length === 1000 }) + '\\n')
       await pool.destroy()
-    `], { env: { ...process.env, NODE_OPTIONS: '', LOG_LEVEL: 'warn' }, stdio: ['ignore', 'pipe', 'inherit'] })
+    `], { env: { ...process.env, NODE_OPTIONS: '' }, stdio: ['ignore', 'pipe', 'inherit'] })
     let out = ''
     child.stdout.on('data', data => { out += data })
     const exitCode = await promise.create(resolve => child.once('close', resolve))

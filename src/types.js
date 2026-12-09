@@ -200,6 +200,15 @@ export const $notification = s.$union(
  */
 export const isContentMessage = type => type === 'ydoc:update:v1' || type === 'prune:v1' || type === 'ydoc:tombstone:v1'
 
+/**
+ * Whether this release knows the message type `type`. A type it does not know is one that a
+ * newer release wrote. A reader skips such a message. A worker must not trim what it cannot
+ * merge: it leaves the stream to a worker that knows the type (`runTask`).
+ *
+ * @param {string} type
+ */
+export const isKnownMessage = type => type === 'auth:check:v1' || isContentMessage(/** @type {Message['type']} */ (type))
+
 export const $docRef = s.$object({ org: $org, docid: s.$string, branch: s.$string })
 
 /**

@@ -25,6 +25,7 @@
  *   <p>:org_last_change:{orgs}                     hash     org → ms of its last change
  *   <p>:next_task_id:{orgs}                        zset     org → when its oldest waiting task began to wait
  *   <p>:cleanup:{orgs}                             hash     primary → the cleanup's scan cursor
+ *   <p>:layout:{orgs}                              string   the version of this layout
  */
 
 /**
@@ -277,3 +278,32 @@ export const encodeNextTaskKey = prefix => `${prefix}:next_task_id:{orgs}`
  * @param {string} prefix
  */
 export const encodeCleanupKey = prefix => `${prefix}:cleanup:{orgs}`
+
+/**
+ * The version of this layout. Redis holds it under `encodeLayoutKey`, and a process compares it
+ * with its own when it starts (`createStream`): it starts on the keys of no other layout, because
+ * it would not find what was written there, and nothing would show it.
+ *
+ * A release that renames a key or changes what a key holds raises the version, and its migration
+ * writes the new one. A release that only adds keys keeps it: an older release does not miss
+ * what it never read.
+ *
+ * Version 1 is the layout of 0.11, which stored no version (see `encodeTaskKey011`).
+ */
+export const layoutVersion = '2'
+
+/**
+ * The version of the layout that the keys under `prefix` have - see `global.js`.
+ *
+ * @param {string} prefix
+ */
+export const encodeLayoutKey = prefix => `${prefix}:layout:{orgs}`
+
+/**
+ * The task queue of 0.11, the one key of its layout that a process looks for: 0.11 creates it
+ * with its first task at the latest and never deletes it, and the migration (`migrate.js`)
+ * deletes it as its last step. While it exists, the keys under `prefix` are those of 0.11.
+ *
+ * @param {string} prefix
+ */
+export const encodeTaskKey011 = prefix => `${prefix}:worker`

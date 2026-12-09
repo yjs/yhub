@@ -10,8 +10,8 @@ import { migrate, pageSize } from '../src/redis/migrate.js'
 /**
  * `bin/migrate-redis.js`: the keys of a 0.11 deployment - seeded here by hand, on a prefix of its
  * own - become the current layout, without their awareness entries, the org index gets the learn
- * stamps of this release, and a worker of this release compacts what was on the streams. A second
- * run changes nothing.
+ * stamps of this release, and a worker of this release compacts what was on the streams. The run
+ * ends with the version of the layout. A second run changes nothing.
  *
  * The old layout has no hash tags, so its keys cannot be renamed on a cluster: the migration runs
  * on the single node the old release used.
@@ -52,9 +52,11 @@ export const testMigrateFromTheOldLayout = async _tc => {
   await add(room('kept'), utils.createUpdateMessage('migrated'))
   for (let i = 0; i < 2 * pageSize; i++) await add(room('kept'), presence)
   await add(room('kept'), utils.nopMessage)
-  // a document with presence only, over two pages
+  // a document with presence only, over two pages. Its content was compacted while it stayed open,
+  // so it is still in the index of live streams
   await enqueue('presence')
   for (let i = 0; i <= pageSize; i++) await add(room('presence'), presence)
+  await redis.zAdd(keys.encodeDocUpdatedKey(org, prefix), [{ value: keys.encodeDocMember(ref('kept')), score: 1700000000001 }, { value: keys.encodeDocMember(ref('presence')), score: 1700000000000 }])
   // a document with compaction off: no task
   await add(room('off'), utils.createUpdateMessage('off'))
   await redis.sAdd(`${prefix}:compaction_disabled`, room('off'))
@@ -80,11 +82,15 @@ export const testMigrateFromTheOldLayout = async _tc => {
     keys.encodeCompactionDisabledKey(org, prefix),
     keys.encodeDocKey(ref('kept'), prefix),
     keys.encodeDocKey(ref('off'), prefix),
+    keys.encodeDocUpdatedKey(org, prefix),
+    keys.encodeLayoutKey(prefix),
     keys.encodeNextTaskKey(prefix),
     keys.encodeOrgUpdatedKey(prefix),
     keys.encodeQuarantineKey(ref('kept'), prefix, 'q1'),
     keys.encodeTaskKey(org, prefix)
   ].sort(), 'only keys of the new layout are left')
+  t.compare(await redis.get(keys.encodeLayoutKey(prefix)), keys.layoutVersion)
+  t.compare(await redis.zRange(keys.encodeDocUpdatedKey(org, prefix), 0, -1), [keys.encodeDocMember(ref('kept'))], 'the stream that was deleted left the index of live streams')
   const [{ messages }] = await hub.stream.getMessages([{ docRef: ref('kept'), clock: '0' }])
   t.compare(messages.map(m => m.type), ['ydoc:update:v1', 'auth:check:v1'], 'the stream lost its awareness entries, and nothing else')
   t.compare((await utils.taskEntries(org, hub)).map(e => e.message), [{ compact: keys.encodeDocMember(ref('kept')) }], 'one task: for the stream with compaction on')
@@ -117,5 +123,63 @@ export const testMigrateFromTheOldLayout = async _tc => {
   }
   await promise.untilAsync(async () => await workerHub.stream.getPendingTasksSize() === 0 && (await workerHub.stream.getActiveStreams()).length === 0, 30000, 100)
   await promise.all([hub.destroy(), workerHub.destroy()])
+  await utils.deleteKeys(`${prefix}:*`)
+}
+
+/**
+ * The version of the key layout (`keys.layoutVersion`). The first process on an empty redis
+ * writes it. A process starts neither on the keys of another layout nor on those of 0.11, which
+ * stored no version - not until a migration migrated every one of them.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testLayoutVersion = async _tc => {
+  const prefix = 'yhub:testing:layout'
+  const redis = utils.yhub.stream.redis
+  const layoutKey = keys.encodeLayoutKey(prefix)
+  /**
+   * Start a process on `prefix`, and stop it.
+   *
+   * @return {Promise<string|null>} the error it refused to start with
+   */
+  const start = async () => {
+    try {
+      await (await utils.createTestHub({ redis: object.assign({}, utils.yhub.conf.redis, { prefix }) })).destroy()
+      return null
+    } catch (err) {
+      return /** @type {Error} */ (err).message
+    }
+  }
+  await utils.deleteKeys(`${prefix}:*`)
+  t.assert(await start() === null)
+  t.compare(await redis.get(layoutKey), keys.layoutVersion, 'the first process writes the version')
+  t.assert(await start() === null, 'and the next one finds it')
+
+  await redis.set(layoutKey, '3')
+  t.assert((await start())?.includes('have layout 3'), 'no start on the keys of another layout')
+  t.compare(await redis.get(layoutKey), '3', 'whose version stays')
+  await redis.del(layoutKey)
+
+  // 0.11: no version, and its task queue
+  const worker = keys.encodeTaskKey011(prefix)
+  await redis.xAdd(worker, '*', { compact: `${prefix}:room:org:doc:main` })
+  t.assert((await start())?.includes('bin/migrate-redis.js'), 'no start on the keys of 0.11')
+  t.assert(await redis.exists(layoutKey) === 0, 'and no version next to them')
+  // the migration runs on the single node the old release used
+  if (utils.mode === 'standalone') {
+    const ref = { org: 'org', docid: 'doc', branch: 'main' }
+    const m = Buffer.from(buffer.encodeAny(utils.createUpdateMessage('old')))
+    await redis.xAdd(`${prefix}:room:org:doc:main`, '*', { m })
+    await redis.xAdd(keys.encodeDocKey(ref, prefix), '*', { m })
+    t.assert((await migrate(redis, prefix)).conflicts === 1)
+    t.assert((await start())?.includes('bin/migrate-redis.js'), 'a migration that left a key behind is still due')
+    await redis.del(keys.encodeDocKey(ref, prefix))
+    t.assert((await migrate(redis, prefix)).conflicts === 0)
+    t.assert(await redis.exists(worker) === 0, 'the queue of 0.11 goes last')
+    t.compare(await redis.get(layoutKey), keys.layoutVersion, 'and the migration ends with the version')
+    t.assert(await start() === null)
+    await redis.set(layoutKey, '3')
+    await t.failsAsync(() => migrate(redis, prefix))
+  }
   await utils.deleteKeys(`${prefix}:*`)
 }

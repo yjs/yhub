@@ -805,10 +805,31 @@ export class Stream {
 }
 
 /**
+ * A process starts only on keys of its own layout (`keys.layoutVersion`). On those of another
+ * release it would not find what was written, and nothing would show it.
+ *
+ * @param {Stream} stream
+ */
+const checkLayout = async stream => {
+  // 0.11 stored no version: its task queue tells that its keys are still there
+  if (await stream.redis.exists(keys.encodeTaskKey011(stream.prefix)) > 0) {
+    throw new Error(`redis holds the keys of yhub 0.11 under the prefix "${stream.prefix}". Stop every server and worker of 0.11 and run bin/migrate-redis.js before this release starts (DEPLOYMENT.md, "Upgrading from 0.11").`)
+  }
+  const layout = await global.readLayout(stream)
+  if (layout !== keys.layoutVersion) {
+    throw new Error(`the redis keys under the prefix "${stream.prefix}" have layout ${layout}, and this release of yhub reads and writes layout ${keys.layoutVersion}. It does not start on the keys of another release.`)
+  }
+}
+
+/**
  * @param {import('./types.js').YHubConfig} config
  */
 export const createStream = async config => {
   const ystream = new Stream(config)
   await ystream.redis.connect()
+  await checkLayout(ystream).catch(async err => {
+    await ystream.destroy()
+    throw err
+  })
   return ystream
 }

@@ -39,7 +39,7 @@ export const testShutdownOnSigterm = async tc => {
     env: {
       ...process.env,
       PORT: shutdownPort.toString(),
-      YHUB_POSTGRES_URL: utils.postgresUrl,
+      ...utils.postgresEnv(),
       YHUB_S3_BUCKET: env.ensureConf('test-s3-bucket'),
       ...utils.redisEnv,
       // its own prefix - its worker must not claim the tasks of the shared test hub
@@ -82,7 +82,7 @@ const startAgainstRefusal = async refusal => {
     env: {
       ...process.env,
       PORT: shutdownPort.toString(),
-      YHUB_POSTGRES_URL: utils.postgresUrl,
+      ...utils.postgresEnv(),
       YHUB_S3_BUCKET: env.ensureConf('test-s3-bucket'),
       YHUB_REDIS_URL: `redis://127.0.0.1:${/** @type {net.AddressInfo} */ (server.address()).port}`,
       YHUB_REDIS_PORT: '',

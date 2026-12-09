@@ -17,6 +17,7 @@ import * as clock from './redis/clock.js'
 import * as global from './redis/global.js'
 import * as orgTasks from './redis/org-tasks.js'
 import { lastContentClock } from './stream.js'
+import { isKnownMessage } from './types.js'
 import { logger } from './logger.js'
 
 const log = logger.child({ module: 'worker' })
@@ -250,6 +251,15 @@ export const runTask = async (yhub, task) => {
       stream.getMessages([{ docRef: task.docRef, clock: '0' }]).then(ms => ms[0] || { messages: [], lastClock: '0' }),
       persistence.retrieveDoc(task.docRef, {})
     ])
+    // a message of a type this release does not know was written by a newer one. Merging without
+    // it and trimming the stream would delete it, so the stream stays as it is, and the task
+    // with it: a worker that knows the type completes it. Like a task of an unknown type
+    // (`orgTasks.visit`), it is handed to this worker again after taskDebounce.
+    const unknown = cachedMessages.messages.find(m => !isKnownMessage(m.type))
+    if (unknown != null) {
+      taskLog.warn({ messageType: unknown.type }, 'found a message of an unknown type on the stream, leaving the task for another worker')
+      return
+    }
     const lastClock = lastContentClock(cachedMessages.messages, persisted.lastClock)
     // before any trim: the org's last change must not leave the stream before it reached the
     // global org index - this repairs a batch of `markOrgUpdated` that a crashed process lost.

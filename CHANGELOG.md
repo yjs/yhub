@@ -24,7 +24,8 @@
 >   Breaking Changes.
 > - **Stop the world, then migrate redis.** Stop every server and worker, run `bin/migrate-redis.js`
 >   once (`npm run start:migrate-redis` in a checkout, `node node_modules/@y/hub/bin/migrate-redis.js`
->   where `@y/hub` is a dependency), then start the new release. **If the migration fails, every
+>   where `@y/hub` is a dependency), then start the new release. It does not start while redis
+>   still holds the keys of 0.11. **If the migration fails, every
 >   update that is not yet persisted in PostgreSQL and S3 may be lost**, so take a snapshot of redis
 >   first. If a longer downtime is acceptable, the 0.11 workers can persist every active stream
 >   before the migration: stop the servers first, wait until `XLEN <prefix>:worker` answers 0, then
@@ -51,6 +52,8 @@ The redis layer was rebuilt: awareness left the document stream, servers stop po
 - **Fan-out:** every write publishes the clock it wrote on the document's sharded pub/sub channel, and a server pulls what is announced, instead of polling every open stream five times a second. A server that fell behind — it was promised entries that are gone, or its pub/sub connection was down for longer than `redis.minMessageLifetime` — closes the document's sockets with `1013`, and the clients sync again. A server pings its pub/sub connection every 5 seconds and measures such a gap between pings, so a reconnect alone counts as a gap of up to 10 seconds: **a server needs a `redis.minMessageLifetime` of at least 20 seconds**, or every reconnect closes its sockets. ([`src/redis/subscriptions.js`](src/redis/subscriptions.js))
 - **Workers** pick the org whose oldest task has waited longest, from `<prefix>:next_task_id:{orgs}`, and claim tasks from that org's queue. A worker that has no free slot goes on as soon as a task finishes. A task of a worker that died is claimed within twice `worker.taskDebounce` (it was `taskDebounce` plus a second). After a crash between a write and the listing of its org, a background cleanup lists the org; until then its updates stay in redis, readable but not compacted. ([`src/worker.js`](src/worker.js))
 - **A hard-deleted document's stream** is trimmed like every other one, once its deletion notice is older than `redis.minMessageLifetime`, so that every server reads the notice. It used to be dropped by the first compaction pass. Nothing is persisted for it, as before.
+- **The key layout has a version, and a process starts only on its own.** `<prefix>:layout:{orgs}` holds the version of the layout that the keys under a prefix have. The first process on an empty Redis writes it, `bin/migrate-redis.js` writes it at its end, and every server and worker compares it when it starts. On the keys of another layout `createYHub` rejects, and the bin scripts exit: on those of 0.11, which stored no version, with the hint to run `bin/migrate-redis.js`. Without the check, a process that starts on the keys of 0.11 serves every document without the updates that are not persisted yet, and nothing shows it. A release that changes the layout raises the version; one that only adds keys keeps it. ([`src/redis/keys.js`](src/redis/keys.js), [`src/stream.js`](src/stream.js))
+- **A worker leaves a stream alone that holds a message of a type it does not know.** That is what a newer release writes during a rolling upgrade. The worker used to merge the document without that message and trim it away with the others. Now the stream stays as it is, and its task stays in the queue for a worker that knows the type, like a task of an unknown type. A server still skips such a message. ([`src/worker.js`](src/worker.js))
 - **A Redis that refuses the credentials ends the process.** When Redis asks for a password that yhub was not given (`NOAUTH`), or refuses the user or password it was given (`WRONGPASS`), yhub logs which of the two it is and exits with code 1. It used to try a wrong password a thousand times first. ([`src/redis/client.js`](src/redis/client.js))
 
 #### Configuration
@@ -119,6 +122,7 @@ The redis layer was rebuilt: awareness left the document stream, servers stop po
 
 - **The test suite also runs against a Redis Cluster and against Sentinel.** `npm run test:cluster` runs it against three primaries, `npm run test:sentinel` against a primary, a replica and three sentinels. CI runs all three modes.
 - **Renamed variables:** `POSTGRES_TESTING` became `TEST_POSTGRES_DATABASE`, a database name on the server of `YHUB_POSTGRES_*`, and `S3_YHUB_TEST_BUCKET` became `TEST_S3_BUCKET`. The cluster and sentinel runs read `TEST_REDIS_CLUSTER_PORT_0` / `TEST_REDIS_SENTINEL_PORT_2`. The ports of the dev containers are `YHUB_REDIS_PORT`, `YHUB_POSTGRES_PORT` and `YHUB_S3_PORT`, each written once. `npm run dev:up` renames the variables of 0.11 in an existing `.env`.
+- **`npm run dev:up` migrates the Redis keys of 0.11.** It runs `bin/migrate-redis.js` after `bin/init-db.js`, for the dev prefix and for the two prefixes that the suite of 0.11 used, so `npm start` and `npm test` keep working on a dev volume that 0.11 wrote to. ([`scripts/dev-env.js`](scripts/dev-env.js))
 - **The benchmark's processes read their connections from the environment.** Their arguments, which `ps` shows, carried the postgres password and the S3 secret key. ([`bin/env-conf.js`](bin/env-conf.js))
 
 ## [0.11.0]

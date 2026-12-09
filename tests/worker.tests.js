@@ -1,5 +1,6 @@
 import * as Y from '@y/y'
 import * as t from 'lib0/testing'
+import * as buffer from 'lib0/buffer'
 import * as promise from 'lib0/promise'
 import * as object from 'lib0/object'
 import * as utils from './utils.js'
@@ -318,4 +319,37 @@ export const testUndecodableTaskDoesNotWedgeTheWorker = async tc => {
   t.compare(restored.get('text').toString(), 'poisoned', 'the document next to the bad entries was compacted')
   // the surviving entry is re-claimed and re-logged every round for as long as this worker runs
   hub.stopWorker()
+}
+
+/**
+ * A message of a type that this release does not know is what a newer release writes during a
+ * rolling upgrade. A worker that merged the stream without it and then trimmed the stream would
+ * delete it. So the worker leaves the stream as it is, and its task for a worker that knows the
+ * type.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testUnknownMessageTypeKeepsTheStream = async tc => {
+  const prefix = 'yhub:testing:newer'
+  await clearPrefix(prefix)
+  const hub = await createWorkerHub({ taskDebounce: 1000 }, prefix)
+  hub.stopWorker()
+  const docRef = { org: utils.defaultOrg, docid: tc.testName + '-index', branch: 'main' }
+  await seedDocRef(hub, docRef, 'kept')
+  const unknown = await hub.stream.redis.xAdd(utils.streamKey(docRef, hub), '*', { m: Buffer.from(buffer.encodeAny({ type: 'ydoc:update:v2', update: new Uint8Array([1]) })) })
+  const task = /** @type {any} */ ({ type: 'compact', docRef, redisClock: await utils.findTask(docRef, hub) })
+
+  await runTask(hub, task)
+  t.compare((await utils.streamEntries(docRef, hub)).length, 2, 'the stream keeps every entry')
+  t.assert(await utils.findTask(docRef, hub) === task.redisClock, 'and its task')
+  t.compare((await hub.persistence.retrieveDoc(docRef, { gc: true })).gcDoc.length, 0, 'nothing is persisted')
+
+  // a worker that knows the type completes the task. Here the message goes instead
+  await hub.stream.redis.xDel(utils.streamKey(docRef, hub), unknown)
+  await runTask(hub, task)
+  const restored = new Y.Doc()
+  ;(await hub.persistence.retrieveDoc(docRef, { gc: true })).gcDoc.forEach(update => Y.applyUpdate(restored, update))
+  t.compare(restored.get('text').toString(), 'kept')
+  await hub.destroy()
+  await clearPrefix(prefix)
 }

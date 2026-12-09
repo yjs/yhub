@@ -31,6 +31,18 @@ const pg = postgresFromEnv()
  */
 export const postgresUrl = withDatabase(pg.url, env.ensureConf('test-postgres-database'))
 export const postgresOptions = pg.options
+
+/**
+ * The `YHUB_POSTGRES_*` variables of a `bin/` process that uses the suite's database. The url
+ * carries no credentials - `postgresFromEnv` took them out - so they are given as parts, also
+ * when the suite's own environment has them in its url.
+ */
+export const postgresEnv = () => ({
+  YHUB_POSTGRES_URL: postgresUrl,
+  YHUB_POSTGRES_USERNAME: postgresOptions.username ?? '',
+  YHUB_POSTGRES_PASSWORD: postgresOptions.password?.() ?? ''
+})
+
 const sql = postgres(postgresUrl, postgresOptions)
 for (const table of ['yhub_ydoc_v1', 'yhub_ydoc_tombstones_v1', 'yhub_ydoc_versions_v1']) {
   await sql`DELETE from ${sql(table)}`

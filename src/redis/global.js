@@ -49,6 +49,13 @@
  * by the worker after a visit. It is unlisted by the worker whose visit found no tasks. The index
  * may list an org that has no tasks, which costs one visit. After a crash it can miss an org that
  * has: `cleanup` holds the cursors of the scan that lists those (see `worker.js`).
+ *
+ * # The layout version (`layout`)
+ *
+ * `layout` holds the version of the layout that the keys under this prefix have
+ * (`keys.layoutVersion`). The first process on an empty redis writes its own, a migration writes
+ * the one it produced, and every process reads it when it starts (`createStream`). It lives in
+ * this slot because every process needs the slot anyway, and it carries no TTL.
  */
 
 import * as redis from 'redis'
@@ -56,6 +63,7 @@ import * as array from 'lib0/array'
 import * as error from 'lib0/error'
 import * as math from 'lib0/math'
 import * as number from 'lib0/number'
+import * as keys from './keys.js'
 import { timeReplyToMs } from './clock.js'
 import { logger } from '../logger.js'
 
@@ -396,3 +404,13 @@ export const readCleanupCursor = async (stream, primary) => (await stream.redis.
 export const commitCleanup = async (stream, primary, from, to, orgs) => {
   await stream.redis.commitCleanup(stream.nextTaskKey, stream.cleanupKey, primary, from, to, orgs)
 }
+
+/**
+ * The layout version of the keys under the prefix of `stream`. On a redis that holds none, this
+ * writes the version of this release (`keys.layoutVersion`) and answers it.
+ *
+ * @internal
+ * @param {Stream} stream
+ * @return {Promise<string>}
+ */
+export const readLayout = async stream => (await stream.redis.set(keys.encodeLayoutKey(stream.prefix), keys.layoutVersion, { condition: 'NX', GET: true }) ?? keys.layoutVersion).toString()

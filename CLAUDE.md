@@ -41,7 +41,9 @@ with servers on ports derived from `TEST_PORT`, so they never touch your dev dat
 
 The tables must already exist. `npm run dev:up` (which `pretest` calls) runs `bin/init-db.js`,
 so a release that adds a table is picked up automatically on the next run. Nothing creates them
-implicitly: not the test harness, not the server, not the worker.
+implicitly: not the test harness, not the server, not the worker. `dev:up` also runs
+`bin/migrate-redis.js`, for the dev prefix and the suite's `yhub:testing` and
+`yhub:testing:shutdown`: yhub does not start on a redis volume that still holds the keys of 0.11.
 
 ```bash
 npm test               # Run all tests
@@ -79,12 +81,12 @@ Environment variables needed for tests: the `YHUB_REDIS_*`, `YHUB_POSTGRES_*` an
 
 ### Components
 - **Server** (`src/server.js`, `bin/server.js`) — uWebSockets.js WebSocket server. Accepts client connections, streams updates through Redis, serves initial sync by merging persisted + cached data. Stateless after initial sync.
-- **Worker** (`src/worker.js`, started by `YHub.startWorker`, `bin/worker.js`) — Background process that finds the orgs with tasks, claims tasks, merges pending updates, persists to S3/PostgreSQL, and trims Redis streams.
+- **Worker** (`src/worker.js`, started by `YHub.startWorker`, `bin/worker.js`) — Background process that finds the orgs with tasks, claims tasks, merges pending updates, persists to S3/PostgreSQL, and trims Redis streams. It leaves alone what a newer release wrote: a task of an unknown type, and a stream that holds a message of an unknown type.
 - **Stream** (`src/stream.js`) — The public `yhub.stream`, and the document stream itself: one redis stream per document for what must be replayable (updates, prunes, tombstones, auth checks). It composes the modules in `src/redis/`.
 - **Redis layer** (`src/redis/`) — Design in `proposals/document-stream.md`. Nothing outside `src/redis/` and `src/stream.js` knows a key name or a line of Lua; each module owns the Lua for its keys and exports it as `scripts`, which `stream.js` registers. Internal functions take the `Stream` and are marked `@internal`.
-  - `keys.js` — the key layout. Every key of an org carries the hash tag `{<org>}`, the org indexes carry `{orgs}`, so yhub runs on a Redis Cluster.
+  - `keys.js` — the key layout and its version. Every key of an org carries the hash tag `{<org>}`, the org indexes carry `{orgs}`, so yhub runs on a Redis Cluster. Redis holds the version in `layout:{orgs}`; `createStream` refuses the keys of another layout, and those of 0.11 until `bin/migrate-redis.js` ran. A release that renames a key or changes what one holds raises `layoutVersion` and ships a migration.
   - `client.js` — the only module that knows `redis.mode`: it builds a `RedisInstance` for a single node, a cluster or a master behind sentinels - the client, its `primaries()`, and the transport of its subscriptions. On a cluster and with sentinels `redis.url` may be a list of urls to ask first. It asks for RESP3 on every connection, and yhub exits if redis refuses it or the credentials of the url.
-  - `global.js` — every call on the `{orgs}` slot: the updated-orgs index and `next_task_id`, which lists the orgs that have tasks.
+  - `global.js` — every call on the `{orgs}` slot: the updated-orgs index, `next_task_id`, which lists the orgs that have tasks, and the layout version.
   - `org-tasks.js` — every call on one org's task queue `task:{<org>}`.
   - `awareness.js` — presence: a hash + zset per document that hold the current state, stamped with the writer's `userid`.
   - `pubsub.js` / `pubsub-managed.js` — sharded pub/sub transports that report when notifications may have been lost: for a single node, and for a client that owns its subscriptions (cluster, sentinel).

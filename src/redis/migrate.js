@@ -11,14 +11,19 @@
  *   <p>:cache:*                                 → dropped
  *
  * Awareness is no longer on the document stream: the `awareness:v1` entries of the streams and
- * the quarantines are deleted, and a stream that held nothing else is deleted with them.
- * `doc_updated`, `org_updated` and `org_last_change` keep their keys. The learn stamps of
- * `org_updated` were ms, one per flush. They become stamps of this release (`redis/global.js`),
- * one per org, in the same order - so a cursor of `GET /updated/v1` that an old release handed
- * out still names the same point.
+ * the quarantines are deleted. A stream that held nothing else is deleted with them, and its
+ * member leaves `doc_updated`. `doc_updated`, `org_updated` and `org_last_change` keep their
+ * keys. The learn stamps of `org_updated` were ms, one per flush. They become stamps of this
+ * release (`redis/global.js`), one per org, in the same order - so a cursor of `GET /updated/v1`
+ * that an old release handed out still names the same point.
  *
- * A second run finds nothing to do, and a run that broke off is finished by the next one. This is
- * the only code that knows the old layout.
+ * The old layout stored no version. Its queue `<p>:worker` is what tells a process at start that
+ * the migration is due (`keys.encodeTaskKey011`), so the queue is deleted last, and then the
+ * version of this layout is written (`keys.layoutVersion`). Both wait for a run that migrated
+ * every key.
+ *
+ * A second run finds nothing to do, and a run that broke off is finished by the next one. Apart
+ * from that queue's name, this is the only code that knows the old layout.
  */
 
 import * as redis from 'redis'
@@ -130,6 +135,9 @@ const oldStampEnd = 1e14
  * @param {string} prefix
  */
 export const migrate = async (client, prefix) => {
+  const layoutKey = keys.encodeLayoutKey(prefix)
+  const layout = await client.get(layoutKey)
+  if (layout != null && layout !== keys.layoutVersion) throw new Error(`the redis keys under the prefix "${prefix}" have layout ${layout}: they are not the keys of 0.11, and this migration writes layout ${keys.layoutVersion}`)
   const stats = { streams: 0, emptied: 0, quarantines: 0, disabled: 0, tasks: 0, orgs: 0, cached: 0, conflicts: 0 }
   // the documents with compaction off: their streams get no task
   const disabledKey = `${prefix}:compaction_disabled`
@@ -153,7 +161,11 @@ export const migrate = async (client, prefix) => {
     const { docRef } = decodeOldKey(roomKey, prefix, 'room')
     const docKey = keys.encodeDocKey(docRef, prefix)
     if (await stripAwareness(client, roomKey) === 0) {
-      // presence only: such a stream no longer exists, and has nothing to compact
+      // presence only: such a stream no longer exists, and has nothing to compact. The old
+      // release kept its member in `doc_updated` for as long as presence kept the stream alive,
+      // and only the trim of a stream removes a member. The member goes first: a run that breaks
+      // off here finds the stream again.
+      await client.zRem(keys.encodeDocUpdatedKey(docRef.org, prefix), keys.encodeDocMember(docRef))
       await client.del(roomKey)
       stats.emptied++
       continue
@@ -178,8 +190,6 @@ export const migrate = async (client, prefix) => {
       stats.conflicts++
     }
   }
-  // the old queue: every stream got its task above
-  await client.del(`${prefix}:worker`)
   // the learn stamps, oldest first: ms × 1000, and the orgs of one flush, which shared a stamp,
   // one after the other. A run that goes on where an earlier one broke off stamps after what
   // that one wrote.
@@ -196,6 +206,12 @@ export const migrate = async (client, prefix) => {
   for (const key of await scan(client, `${prefix}:cache:*`)) {
     await client.del(key)
     stats.cached++
+  }
+  // last, and only once every key is migrated: the old queue (every stream got its task above),
+  // which keeps the processes of this release from starting, and then the version
+  if (stats.conflicts === 0) {
+    await client.del(keys.encodeTaskKey011(prefix))
+    await client.set(layoutKey, keys.layoutVersion)
   }
   return stats
 }

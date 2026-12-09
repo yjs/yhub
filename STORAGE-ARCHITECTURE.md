@@ -401,6 +401,7 @@ Every key of an org carries the Redis Cluster hash tag `{<org>}` — the braces 
 - **Updated-documents index**: `{prefix}:doc_updated:{<org>}`, a zset of the org's documents with live stream content, scored by the ms of their last change.
 - **Updated-orgs index**: `{prefix}:org_last_change:{orgs}`, a hash of every org that ever changed a document → the ms of the stream id of its last content message (`t`), and `{prefix}:org_updated:{orgs}`, a zset with one member `{org}:{t}` per org, scored by when the index learned of that change: its learn stamp, the redis TIME in ms × 1000, or the latest stamp + 1 if that is higher. So every org has a stamp of its own, and stamps strictly increase. Both are kept forever — one entry per org — and start empty: nothing is backfilled from postgres, an org enters with its first change after the upgrade or when the worker compacts one of its documents (with that document's last change). One Lua script (`updateOrgs`) writes them: it raises an org's `t` and swaps the org's member for a restamped one only when `t` went up — it finds the old member through the hash, so neither key may be edited by hand. Each process reports the orgs it wrote to in one call every `redis.orgUpdatedFlushInterval` (1 s); the compact worker reports a document's last change before it trims the stream, which repairs a batch a crashed process lost. `GET /updated/v1` pages the zset with plain redis reads (API.md, "Updated orgs").
 - **Documents with compaction off**: `{prefix}:compaction_disabled:{<org>}`, a set.
+- **Layout version**: `{prefix}:layout:{orgs}`, a string: the version of this key layout (`2`; the layout of 0.11 was the first and stored none). See [Schema Versioning Strategy](#schema-versioning-strategy).
 
 ### Awareness
 
@@ -486,3 +487,20 @@ This enables:
 - Adding new versions without breaking existing data
 - Parallel support for multiple versions during migration
 - Clear identification of data format in storage
+
+What a process does with a version it does not know, which is what a newer release writes while
+both run:
+
+- **A stream message of an unknown type** is skipped by a server, which logs it. A worker does not
+  compact a stream that holds one: it would merge the document without the message and then trim
+  it away. The stream and its task stay for a worker that knows the type.
+- **A task of an unknown type** stays in its queue.
+- **A notification of an unknown type** is logged and ignored.
+
+The Redis key layout has one version for all keys, stored in `{prefix}:layout:{orgs}`. A release
+that renames a key or changes what a key holds raises it and ships a migration, which writes the
+new version. A release that only adds keys keeps it. Every server and worker compares the version
+when it starts, and starts only on the layout it reads and writes: on another one it would not
+find what was written, and nothing would show it. On an empty Redis the first process writes the
+version. The layout of 0.11 stored none; its task queue `{prefix}:worker` tells a process that
+those keys still wait for `bin/migrate-redis.js`.

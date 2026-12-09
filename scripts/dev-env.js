@@ -10,7 +10,7 @@
  * bottom of `.env` - everything above that section is yours and is preserved.
  *
  *   node scripts/dev-env.js            # ensure an allocation, write .env
- *   node scripts/dev-env.js --up       # ... + start the dev infrastructure + init databases
+ *   node scripts/dev-env.js --up       # ... + start the dev infrastructure + init databases + migrate redis keys of 0.11
  *   node scripts/dev-env.js --up --cluster  # ... + a redis cluster (also with TEST_CLUSTER=true)
  *   node scripts/dev-env.js --up --sentinel # ... + a primary, a replica and three sentinels (also with TEST_SENTINEL=true)
  *   node scripts/dev-env.js --down     # stop the dev infrastructure (keeps volumes)
@@ -260,6 +260,12 @@ if (env.hasParam('--up')) {
       return false
     }
   }, 60000, 1000)
+  // A redis volume that 0.11 wrote to holds its keys, and this release does not start on those:
+  // migrate them, as the standalone image does each time it starts. The dev prefix, and the two
+  // prefixes the suite of 0.11 used. A run that finds nothing to do changes nothing.
+  for (const prefix of [undefined, 'yhub:testing', 'yhub:testing:shutdown']) {
+    execFileSync(process.execPath, ['--env-file', '.env', 'bin/migrate-redis.js'], { cwd: root, stdio: 'inherit', env: { ...process.env, YHUB_LOG_LEVEL: 'warn', ...(prefix == null ? {} : { YHUB_REDIS_PREFIX: prefix }) } })
+  }
 }
 
 if (env.hasParam('--down')) compose(['--profile', 'cluster', '--profile', 'sentinel', 'down', '--remove-orphans'])

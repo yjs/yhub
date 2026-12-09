@@ -195,6 +195,8 @@ What to know before running with sentinels:
 ### Upgrading from 0.11
 
 The Redis keys changed, and the two layouts do not work together. The upgrade is stop-the-world.
+A server or worker of the new release does not start on a Redis that still holds the keys of 0.11:
+it says that the migration is due, and exits.
 What PostgreSQL and S3 hold needs no migration. What only Redis holds moves to the new keys with
 `bin/migrate-redis.js`: the updates that no worker has persisted yet, the quarantines, the
 documents with compaction off and the index of `GET /updated/v1`.
@@ -210,8 +212,15 @@ node node_modules/@y/hub/bin/migrate-redis.js   # where @y/hub is installed as a
 It renames the document streams and quarantines, moves the tasks into per-org queues, drops
 presence from the streams, rewrites the stamps of the updated-orgs index (a cursor of
 `GET /updated/v1` stays valid) and drops the response cache. It logs what it moved and exits with
-0. It exits with 1 if it could not migrate a key, which happens when the new release wrote that key
-first. A second run finds nothing to do, and a run that broke off can be run again.
+0. It exits with 1 if it could not migrate a key, which happens when a key of the new layout
+exists for the same document. It logs both keys, and the new release does not start until a later
+run migrated every key. A second run finds nothing to do, and a run that broke off can be run
+again.
+
+The migration ends by writing the version of the key layout to `{prefix}:layout:{orgs}`. Every
+server and worker compares that version when it starts, and starts only on the layout it reads
+and writes. On an empty Redis the first process writes the version. A later release that changes
+the Redis keys says so in its changelog, ships its migration, and raises the version.
 
 **If the migration fails, every update that is not yet persisted in PostgreSQL and S3 may be
 lost.** Take a snapshot of Redis before it (for example with `BGSAVE`): restored, it lets you start

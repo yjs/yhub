@@ -2,7 +2,7 @@
 
 - Status: testing
 - Created: 2026-11-21
-- Last updated: 2026-12-02
+- Last updated: 2026-12-09
 
 All six steps of §10 are implemented and not released yet. §12 says where the code is, what it
 decides beyond this plan, and what ran. The plan replaces the room stream, the global worker
@@ -128,6 +128,15 @@ Decided after the release review (2026-12-02):
   says which of the two it is (§6.2).
 - **Node 26** is the one supported Node version: locally, in CI and in the images (§12).
 
+Decided with the review of the release (2026-12-09):
+- **The key layout has a version,** stored in `<p>:layout:{orgs}`, and every process compares it
+  when it starts. It does not start on the keys of another layout, nor on those of 0.11, which
+  stored no version. The migration deletes the queue of 0.11 last and then writes the version
+  (§2, §10).
+- **A worker leaves a stream alone that holds a message of a type it does not know,** and its
+  task with it, as it leaves a task of an unknown type. A later release can then add a message
+  type and run next to this one (§3, §5.5).
+
 No question is open (§11.1). Four issues in node-redis limit the plan on a cluster and with
 sentinels (§11.3).
 
@@ -186,6 +195,7 @@ they are removed.
 | `<p>:org_last_change:{orgs}` | hash | Unchanged | Never |
 | `<p>:next_task_id:{orgs}` | zset | org → the time at which its oldest waiting task began to wait (§5.4) | When a visit finds the org's queue empty (§5.5) |
 | `<p>:cleanup:{orgs}` | hash | The cleanup's scan cursor, one per primary (§5.6) | Never |
+| `<p>:layout:{orgs}` | string | The version of this layout: `2` (below) | Never |
 
 `room` disappears from the key names. [naming.md](./naming.md) §1 deferred that rename to a release
 with a migration, and this is that release. `quarantine_room` becomes `quarantine`.
@@ -194,12 +204,29 @@ with a migration, and this is that release. `quarantine_room` becomes `quarantin
 the member of `doc_updated` (as before), the member of `compaction_disabled`, and the payload of a
 compact task. A task's org is the org of its queue.
 
+**The layout version.** The layout has one version for all keys. This layout is version 2, and
+the layout of 0.11, which stored none, was the first.
+- **Who writes it:** the first process on an empty Redis (`SET NX`), and a migration at its end.
+- **Who reads it:** every process when it starts, with the same call. A process starts only on
+  its own version. On another layout it would not find what was written there, and nothing
+  would show it.
+- **The keys of 0.11** are recognized by their task queue `<p>:worker`. 0.11 creates it with its
+  first task at the latest and never deletes it. A process that finds it does not start, and
+  names the migration.
+- **When it changes:** a release that renames a key or changes what a key holds raises the
+  version and ships the migration. A release that only adds keys keeps it, because an older
+  release does not miss what it never read.
+- There is no check while a process runs, and so no timer.
+
 ## 3. The document stream
 
 The stream holds four entry types:
 - **Content** (`isContentMessage`): `ydoc:update:v1`, `prune:v1` and `ydoc:tombstone:v1`.
 - **`auth:check:v1`**, which is not content but must be replayable: `initialSync` reads the auth
   checks, and a lost check would leave a revoked user connected.
+
+**A type that a release does not know** is one that a newer release wrote. A server skips such a
+message. A worker does not compact a stream that holds one (§5.5).
 
 `awareness:v1` leaves the stream. As a result:
 - **No awareness-only tasks.** A document with only presence never creates a stream, so it never
@@ -536,6 +563,12 @@ stream or enqueues the successor task. Two other paths remove tasks:
 
 None of the three deletes a queue or changes `next_task_id`. A queue that they leave empty is
 deleted by the org's next visit.
+
+**A stream with a message of an unknown type** is not compacted. Merging the document without
+that message and then trimming the stream would delete it. `runTask` returns after it read the
+stream: nothing is persisted, nothing is trimmed, and the task stays pending. A visit hands it to
+a worker again after `taskDebounce`, as it does with a task of an unknown type (§5.4). A worker of
+the release that wrote the message completes it.
 
 **Unlisting.** Only a visit that finds no tasks unlists an org:
 1. The visit deletes the queue (§5.4).
@@ -1860,7 +1893,9 @@ of §6.3, which waits for node-redis.
    - Add the `{<org>}` tags and the `room` → `doc` rename, and pass every key through `KEYS`.
    - Add `$org`, the schema for an org name, to every schema that carries one (§2).
    - Add a `bin` migration that re-keys streams, quarantines and per-org disabled sets, deletes
-     `awareness:v1` entries and drops the cache.
+     `awareness:v1` entries and drops the cache. A stream that held only presence is deleted, and
+     its member leaves `doc_updated`. The run ends by deleting the queue of 0.11 and writing the
+     layout version (§2), unless it could not migrate a key.
    - The global queue and the `XREAD` loop still work at this point, on a single node.
 2. **Task queues.**
    - Per-org queues, `next_task_id`, the listing in the flush, the worker loop with the pick, the

@@ -2,55 +2,85 @@
 
 ## [Unreleased]
 
-> **Upgrading:**
+> **Upgrading:** this release cannot run next to 0.11, because the redis keys changed. Update the
+> configuration first, then stop every server and worker, migrate redis and start the new release.
 >
-> - **Stop the world, then migrate redis.** The redis keys changed and the two layouts do not work
->   together, so this release cannot be rolled out next to 0.11. We suggest migrating what redis
->   holds with `bin/migrate-redis.js`: stop every server and worker, run it once
->   (`npm run start:migrate-redis` in a checkout, `node node_modules/@y/hub/bin/migrate-redis.js`
->   where `@y/hub` is a dependency), then start the new release. **If the migration fails, every
->   update that is not yet persisted in PostgreSQL and S3 may be lost**, so take a snapshot of redis
->   first. With a longer downtime the 0.11 workers persist every active stream before the
->   migration: stop the servers first, wait until `XLEN <prefix>:worker` answers 0, then stop the
->   workers and migrate. The standalone Docker image migrates by itself when it starts. See
->   [DEPLOYMENT.md](DEPLOYMENT.md#upgrading-from-011).
-> - **Node 26** is required. See Breaking Changes.
-> - **Redis 7.0 or later, or Valkey 7.2 or later** is required, for sharded pub/sub.
-> - **`redis.minMessageLifetime` of a server must be at least 20 seconds** (the default is 60). See
->   Breaking Changes.
-> - **Consumers of `GET /updated/v1`** receive `next` as a string. A cursor they stored still works
->   as `since`. See Breaking Changes.
+> - **Node 26** and **Redis 7.0 or later, or Valkey 7.2 or later** (for sharded pub/sub) are
+>   required. See Breaking Changes.
 > - **Rename the environment variables** to `YHUB_*`, for example `REDIS` to `YHUB_REDIS_URL`,
 >   `POSTGRES` to `YHUB_POSTGRES_URL` and `S3_YHUB_BUCKET` to `YHUB_S3_BUCKET`. yhub ignores the
 >   variables of 0.11: an unrenamed `S3_YHUB_BUCKET` turns S3 persistence off. In Kubernetes, set
->   `enableServiceLinks: false` in the pod spec. `npm run dev:up` renames the variables of an
->   existing `.env` by itself. See Breaking Changes.
+>   `enableServiceLinks: false` in the pod spec. See Breaking Changes.
+> - **S3 configuration.** `YHUB_S3_ENDPOINT` is a url now (`https://s3.example.com`, unset for AWS
+>   S3), and its scheme replaces `S3_SSL`. `YHUB_S3_REGION` is new: the bucket's region on AWS S3,
+>   optional for other stores. Code that constructs `S3PersistenceV1` passes the AWS SDK's
+>   `S3ClientConfig` as `client`. See Breaking Changes.
 > - **Move `redis.taskDebounce` to `worker.taskDebounce`.** A `redis.taskDebounce` is ignored like
 >   any unknown key, and the worker falls back to the default of 120 seconds. See Breaking Changes.
 > - **Library users set the log level with `logger.level`** (`import { logger } from '@y/hub'`).
 >   `createYHub` reads no environment variable, so `LOG_LEVEL` no longer reaches it. See Breaking
 >   Changes.
-> - **S3 configuration.** `YHUB_S3_ENDPOINT` is a url now (`https://s3.example.com`, unset for AWS
->   S3), and `YHUB_S3_REGION` is new: the bucket's region on AWS S3, optional for other stores.
->   `S3_SSL` is gone: the scheme of the url says it. Code that constructs `S3PersistenceV1` passes
->   the AWS SDK's `S3ClientConfig` as `client`. See Breaking Changes.
+> - **`redis.minMessageLifetime` of a server must be at least 20 seconds** (the default is 60). See
+>   Breaking Changes.
+> - **Stop the world, then migrate redis.** Stop every server and worker, run `bin/migrate-redis.js`
+>   once (`npm run start:migrate-redis` in a checkout, `node node_modules/@y/hub/bin/migrate-redis.js`
+>   where `@y/hub` is a dependency), then start the new release. **If the migration fails, every
+>   update that is not yet persisted in PostgreSQL and S3 may be lost**, so take a snapshot of redis
+>   first. If a longer downtime is acceptable, the 0.11 workers can persist every active stream
+>   before the migration: stop the servers first, wait until `XLEN <prefix>:worker` answers 0, then
+>   stop the workers and migrate. The standalone Docker image migrates by itself when it starts. See
+>   [DEPLOYMENT.md](DEPLOYMENT.md#upgrading-from-011).
+> - **Consumers of `GET /api/updated/v1`** receive `next` as a string. A cursor they stored still
+>   works as `since`. See Breaking Changes.
 > - No database migration. `npm run start:init` no longer touches redis.
 
 ### Breaking Changes
 
-- **The redis layer was rebuilt: awareness left the document stream, servers stop polling, and compaction tasks live in one queue per org.** Design and measurements are in [proposals/document-stream.md](proposals/document-stream.md).
-  - **Keys:** every key of an org carries the redis cluster hash tag `{<org>}`, and `room` became `doc`: `{prefix}:doc:{<org>}:{docid}:{branch}`, `{prefix}:quarantine:{<org>}:...`, `{prefix}:task:{<org>}`, `{prefix}:compaction_disabled:{<org>}`. The global `{prefix}:worker` queue is gone. `bin/migrate-redis.js` renames what exists. ([`src/redis/keys.js`](src/redis/keys.js))
-  - **Awareness** is stored as its current state (a hash and a zset per document, expiring 30 s after the last change) instead of as stream messages. `yhub.stream.addMessage` no longer accepts `awareness:v1`. Every state is stamped with the `userid` of the connection, `PATCH` request or agent that wrote it (`null` for an anonymous one): `userid` is a reserved top-level property and overwrites a client's own value. A state that is not a JSON object is replaced by `{ userid }`. A connecting client is sent the clients that are present, and no longer the ones that left. A document that only ever receives presence creates no stream and no compaction task. ([API docs](API.md#websocket), [`src/redis/awareness.js`](src/redis/awareness.js))
-  - **Fan-out:** every write publishes the clock it wrote on the document's sharded pub/sub channel, and a server pulls what is announced, instead of polling every open stream five times a second. A server that fell behind — it was promised entries that are gone, or its pub/sub connection was down for longer than `redis.minMessageLifetime` — closes the document's sockets with `1013`, and the clients sync again. A server pings its pub/sub connection every 5 seconds and measures such a gap between pings, so a reconnect alone counts as a gap of up to 10 seconds: **a server needs a `redis.minMessageLifetime` of at least 20 seconds**, or every reconnect closes its sockets. ([`src/redis/subscriptions.js`](src/redis/subscriptions.js))
-  - **Workers** pick the org whose oldest task waited longest, from `{prefix}:next_task_id:{orgs}`, and claim tasks from that org's queue. A worker that has no free slot goes on as soon as a task finishes. A task of a worker that died is claimed within twice `worker.taskDebounce` (it was `taskDebounce` plus a second). After a crash between a write and the listing of its org, a background cleanup lists the org; until then its updates stay in redis, readable but not compacted. ([`src/worker.js`](src/worker.js))
-  - **A hard-deleted document's stream** is trimmed like every other one, once its deletion notice is older than `redis.minMessageLifetime`, so that every server reads the notice. It used to be dropped by the first compaction pass. Nothing is persisted for it, as before.
-  - **JS api:** `yhub.stream.getTime(org)` takes the org whose clock it reads. `yhub.stream.getMessages` reads each document with a call of its own and no longer takes the `redisClient` / `blocking` options or stream names; its entries have no `streamName`. Gone from `yhub.stream`: `workerStreamName`, `workerGroupName`, `compactionDisabledSetName`, `redisSubscriptions`, `subs`, `subUpdates`, `claimTasks`, `renewTasks`. `getPendingTasksSize`, `getActiveStreams` and `getDisabledCompactionDocRefs` now scan the keyspace. `getDoc` returns `awarenessClock` next to `awareness`. Code that wrapped `yhub.stream.addMessage` to observe writes still sees every stream write, but no presence.
-- **`GET /updated/v1`: the cursor is `<ms>-<seq>`, and `limit` is exact.** Every org now has a learn clock of its own, where the orgs of one report shared a millisecond. So a page holds at most `limit` orgs (it used to run past `limit` to the end of a millisecond), and `next` is a string like `1764547200000-12` instead of a number. `since` takes that string, and still takes a plain number of ms, which is read as `<ms>-0` — a cursor stored before the upgrade goes on where it was. `yhub.stream.getUpdatedOrgs` takes and returns the same strings. `bin/migrate-redis.js` rewrites the stamps of `{prefix}:org_updated:{orgs}`. `GET /updated/v1/{org}` is unchanged. ([API docs](API.md#updated-orgs), [`src/redis/global.js`](src/redis/global.js))
-- **An org name is a nonempty string.** `$docRef` refuses an empty `org`, and an empty name in a global `orgs` grant is rejected like any malformed permission. The keys of an org named `''` could not share a slot. A route never received one: a path with an empty `{org}` segment matches no route (`404`).
-- **`redis` (node-redis) 6.4.** Its defaults changed: the protocol is RESP3, and a command that waits for a connection that is down fails after 5 seconds instead of waiting.
-- **RESP3 is required.** yhub asks for RESP3 on every Redis connection, and `redis.clientOptions.RESP` no longer changes that. A Redis - or a proxy in front of it - that does not speak RESP3 refuses the handshake: yhub says so and exits, instead of trying to connect again. Redis 7.0 and Valkey 7.2, which yhub needs anyway, both speak it.
-- **A Redis that refuses the credentials ends the process.** When Redis asks for a password that yhub was not given (`NOAUTH`), or refuses the user or password it was given (`WRONGPASS`), yhub logs which of the two it is and exits with code 1. It used to try a wrong password a thousand times first. ([`src/redis/client.js`](src/redis/client.js))
+#### Requirements
+
 - **Node 26 is required** (`engines.node: ^26.0.0`). Node 22 and 24 are no longer supported or tested: CI, the Docker images and the standalone image run Node 26.
+- **Redis 7.0 or later, or Valkey 7.2 or later, and RESP3.** The fan-out (below) uses sharded pub/sub, which Redis 7.0 introduced. yhub asks for RESP3 on every Redis connection, and `redis.clientOptions.RESP` no longer changes that. A Redis — or a proxy in front of it — that does not speak RESP3 refuses the handshake: yhub says so and exits, instead of trying to connect again.
+- **`redis` (node-redis) 6.4.** Besides RESP3, it changed a default: a command that waits for a connection that is down fails after 5 seconds instead of waiting.
+
+#### Redis layer
+
+The redis layer was rebuilt: awareness left the document stream, servers stop polling, and compaction tasks live in one queue per org. Design and measurements are in [proposals/document-stream.md](proposals/document-stream.md).
+
+- **Keys:** every key of an org carries the redis cluster hash tag `{<org>}`, and `room` became `doc`: `<prefix>:doc:{<org>}:<docid>:<branch>`, `<prefix>:quarantine:{<org>}:...`, `<prefix>:task:{<org>}`, `<prefix>:compaction_disabled:{<org>}`. The global `<prefix>:worker` queue is gone. `bin/migrate-redis.js` renames what exists. ([`src/redis/keys.js`](src/redis/keys.js))
+- **Awareness** is stored as its current state (a hash and a zset per document, expiring 30 s after the last change) instead of as stream messages. Every state is stamped with the `userid` of the connection, `PATCH` request or agent that wrote it (`null` for an anonymous one): `userid` is a reserved top-level property and overwrites a client's own value. A state that is not a JSON object is replaced by `{ userid }`. A connecting client is sent the clients that are present, and no longer the ones that left. A document that only ever receives presence creates no stream and no compaction task. ([API docs](API.md#websocket), [`src/redis/awareness.js`](src/redis/awareness.js))
+- **Fan-out:** every write publishes the clock it wrote on the document's sharded pub/sub channel, and a server pulls what is announced, instead of polling every open stream five times a second. A server that fell behind — it was promised entries that are gone, or its pub/sub connection was down for longer than `redis.minMessageLifetime` — closes the document's sockets with `1013`, and the clients sync again. A server pings its pub/sub connection every 5 seconds and measures such a gap between pings, so a reconnect alone counts as a gap of up to 10 seconds: **a server needs a `redis.minMessageLifetime` of at least 20 seconds**, or every reconnect closes its sockets. ([`src/redis/subscriptions.js`](src/redis/subscriptions.js))
+- **Workers** pick the org whose oldest task has waited longest, from `<prefix>:next_task_id:{orgs}`, and claim tasks from that org's queue. A worker that has no free slot goes on as soon as a task finishes. A task of a worker that died is claimed within twice `worker.taskDebounce` (it was `taskDebounce` plus a second). After a crash between a write and the listing of its org, a background cleanup lists the org; until then its updates stay in redis, readable but not compacted. ([`src/worker.js`](src/worker.js))
+- **A hard-deleted document's stream** is trimmed like every other one, once its deletion notice is older than `redis.minMessageLifetime`, so that every server reads the notice. It used to be dropped by the first compaction pass. Nothing is persisted for it, as before.
+- **A Redis that refuses the credentials ends the process.** When Redis asks for a password that yhub was not given (`NOAUTH`), or refuses the user or password it was given (`WRONGPASS`), yhub logs which of the two it is and exits with code 1. It used to try a wrong password a thousand times first. ([`src/redis/client.js`](src/redis/client.js))
+
+#### Configuration
+
+- **The environment variables are named after the part of yhub they configure, and a connection is a url, its parts, or both.** `YHUB_*` configures what the server and the worker share, `YHUB_SERVER_*` the server (`YHUB_SERVER_WS_*` its websocket messages) and `YHUB_WORKER_*` the worker. [`.env.template`](.env.template) lists every variable, and the other docs link to it.
+
+  | 0.11 | now |
+  |---|---|
+  | `REDIS` | `YHUB_REDIS_URL`, or `YHUB_REDIS_HOST` and `YHUB_REDIS_PORT`; credentials also in `YHUB_REDIS_USERNAME` / `YHUB_REDIS_PASSWORD` |
+  | `POSTGRES` | `YHUB_POSTGRES_URL`, or `YHUB_POSTGRES_HOST` and `YHUB_POSTGRES_PORT`; credentials also in `YHUB_POSTGRES_USERNAME` / `YHUB_POSTGRES_PASSWORD` |
+  | `S3_ENDPOINT`, `S3_PORT`, `S3_SSL` | `YHUB_S3_ENDPOINT`, a url whose scheme replaces `S3_SSL` (`http://minio:9000`); or `YHUB_S3_HOST` and `YHUB_S3_PORT`, which connect with `https` |
+  | `S3_YHUB_BUCKET` | `YHUB_S3_BUCKET` |
+  | `REDIS_TASK_DEBOUNCE` | `YHUB_WORKER_TASK_DEBOUNCE` |
+  | `CORS_ORIGIN` | `YHUB_SERVER_CORS_ORIGIN` |
+  | `REDIS_PREFIX`, `REDIS_MIN_MESSAGE_LIFETIME`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `LOG_LEVEL`, `SHUTDOWN_DRAIN_MS`, `USE_Y_NATIVE` | the same with `YHUB_` in front |
+  | `PORT`, `UWS_HTTP_MAX_HEADERS_SIZE` | unchanged: PaaS platforms set `PORT`, and uWebSockets.js reads the other itself |
+
+  New in this release: `YHUB_REDIS_MODE`, `YHUB_REDIS_SENTINEL_NAME` and `YHUB_REDIS_SENTINEL_PASSWORD` (see New Features), `YHUB_S3_REGION` and `YHUB_S3_FORCE_PATH_STYLE` (see S3 plugin).
+
+  - **We recommend one url per connection**, with the host, the port and the credentials in it, as before. **A part fills in what the url leaves out, and a part that disagrees with the url stops yhub**: `YHUB_REDIS_URL=redis://cache` with `YHUB_REDIS_PORT=6380` connects to `cache:6380`; a url that names another port is an error. So a port can be written once, where compose and yhub both read it. Tools that accept both usually let one of them win silently (libpq the connection string, Spring Boot the url). Without a url, `_HOST`, `_PORT`, `_USERNAME` and `_PASSWORD` make one.
+  - **Credentials never stay in a url.** The bin scripts take them out of every url they read and hand them to the clients only in a function (a node-redis `credentialsProvider`, a postgres.js `password` function, the S3 SDK's `credentials` provider), so `yhub.conf` and the logged urls carry none, and no error message names a password. The library still accepts credentials in `redis.url` and `postgres`.
+  - **A `*_PORT` that holds a url stops yhub with a hint.** Kubernetes sets `<SERVICE>_PORT=tcp://<ip>:<port>` in every pod for every Service of the namespace, and a Service named `yhub-redis` sets `YHUB_REDIS_PORT`. Set `enableServiceLinks: false` in the pod spec of yhub ([DEPLOYMENT.md](DEPLOYMENT.md#5-full-environment-configuration)).
+  - **The variables of 0.11 are ignored.** An unrenamed `S3_YHUB_BUCKET` turns S3 persistence off, an unrenamed `REDIS_PREFIX` starts on an empty keyspace.
+- **`redis.taskDebounce` is now `worker.taskDebounce`.** Only the worker uses it: it decides when a task can be claimed and how often a worker looks for one. A `redis.taskDebounce` is ignored like any unknown key, so the worker falls back to the default of 120 seconds. The bin scripts read it from `YHUB_WORKER_TASK_DEBOUNCE`.
+- **The library reads no environment variable.** `createYHub(conf)` takes everything from its config, and only the bin scripts read the environment ([`bin/env-conf.js`](bin/env-conf.js)). What third-party code reads itself is unchanged and listed in [`.env.template`](.env.template): `UWS_HTTP_MAX_HEADERS_SIZE`, the AWS SDK's `AWS_*`, postgres.js's `PG*`.
+  - **Log level:** set the exported `logger.level` (`import { logger } from '@y/hub'`). The compute threads take over the level the logger has when they start. `LOG_LEVEL` (now `YHUB_LOG_LEVEL`) is read by the bin scripts only.
+  - **Native merge:** the experimental merge with the native yrs binding is turned on with the config's `useYNative: true`. `USE_Y_NATIVE` (now `YHUB_USE_Y_NATIVE`) is read by the bin scripts only.
+
+#### S3 plugin
+
 - **The S3 plugin talks to the store through `@aws-sdk/client-s3` instead of `minio`, and its options follow the SDK's `S3ClientConfig`.** minio's newest release pins dependencies with security advisories that no override fixes without breaking it (`npm audit --omit=dev` reported four, three of them high); the AWS SDK brings none. `S3PersistenceV1` takes the SDK's configuration as `client` and passes it to `new S3Client(...)` as it is:
 
   | before | now |
@@ -62,34 +92,34 @@
   | `retryDelay`, one retry of a transient failure | `client.maxAttempts` / `client.retryStrategy`: the SDK retries transient failures and throttling, 3 attempts with jittered backoff by default. A download that breaks off after the response began is fetched once more by the plugin. Failures are logged with the object's key. |
   | `requestTimeout` | `client.requestHandler.socketTimeout`, still `60000` by default unless `requestHandler` is a handler instance. |
 
-  `bucket`, `enable`, `branches`, `deleteVersions` and `deleteDelay` are unchanged. The default configuration loader reads `YHUB_S3_ENDPOINT` as a url (or `YHUB_S3_HOST` and `YHUB_S3_PORT`) and `YHUB_S3_REGION` and `YHUB_S3_FORCE_PATH_STYLE` (`true`/`false`, to override the default) besides `YHUB_S3_ACCESS_KEY` and `YHUB_S3_SECRET_KEY`; `S3_SSL` is gone, and a variable left unset is left to the SDK (`AWS_REGION`, `AWS_ENDPOINT_URL_S3`, its credential chain). Objects over 5 MB are still uploaded in parts of 5 MB, a failed upload is aborted, and `s3:ListBucketMultipartUploads` and `s3:ListMultipartUploadParts` are no longer needed. The SDK sends CRC32 checksums by default: a store that refuses them takes `requestChecksumCalculation: 'WHEN_REQUIRED'` and `responseChecksumValidation: 'WHEN_REQUIRED'` (or `AWS_REQUEST_CHECKSUM_CALCULATION` / `AWS_RESPONSE_CHECKSUM_VALIDATION`). ([README](README.md#s3-persistence-s3persistencev1), [`src/plugins/s3.js`](src/plugins/s3.js), [`bin/env-conf.js`](bin/env-conf.js))
-- **The environment variables are named after the part of yhub they configure, and a connection is a url, its parts, or both.** `YHUB_*` configures what the server and the worker share, `YHUB_SERVER_*` the server (`YHUB_SERVER_WS_*` its websocket messages) and `YHUB_WORKER_*` the worker. [`.env.template`](.env.template) lists every variable, and the other docs link to it.
+  - **Unchanged:** `bucket`, `enable`, `branches`, `deleteVersions` and `deleteDelay`. Objects over 5 MB are still uploaded in parts of 5 MB, and a failed upload is aborted. `s3:ListBucketMultipartUploads` and `s3:ListMultipartUploadParts` are no longer needed.
+  - **Environment:** the bin scripts read `YHUB_S3_ENDPOINT` as a url (or `YHUB_S3_HOST` and `YHUB_S3_PORT`), `YHUB_S3_REGION`, and `YHUB_S3_FORCE_PATH_STYLE` (`true`/`false`, to override the default), besides `YHUB_S3_ACCESS_KEY` and `YHUB_S3_SECRET_KEY`. A variable left unset is left to the SDK (`AWS_REGION`, `AWS_ENDPOINT_URL_S3`, its credential chain).
+  - **Checksums:** the SDK sends CRC32 checksums by default. A store that refuses them takes `requestChecksumCalculation: 'WHEN_REQUIRED'` and `responseChecksumValidation: 'WHEN_REQUIRED'` (or `AWS_REQUEST_CHECKSUM_CALCULATION` / `AWS_RESPONSE_CHECKSUM_VALIDATION`).
 
-  | before | now |
-  |---|---|
-  | `REDIS` | `YHUB_REDIS_URL`, or `YHUB_REDIS_HOST` and `YHUB_REDIS_PORT`; credentials also in `YHUB_REDIS_USERNAME` / `YHUB_REDIS_PASSWORD` |
-  | `POSTGRES` | `YHUB_POSTGRES_URL`, or `YHUB_POSTGRES_HOST` and `YHUB_POSTGRES_PORT`; credentials also in `YHUB_POSTGRES_USERNAME` / `YHUB_POSTGRES_PASSWORD` |
-  | `S3_ENDPOINT`, `S3_PORT` | `YHUB_S3_ENDPOINT`, or `YHUB_S3_HOST` and `YHUB_S3_PORT` |
-  | `S3_YHUB_BUCKET` | `YHUB_S3_BUCKET` |
-  | `REDIS_TASK_DEBOUNCE` | `YHUB_WORKER_TASK_DEBOUNCE` |
-  | `CORS_ORIGIN` | `YHUB_SERVER_CORS_ORIGIN` |
-  | `REDIS_MODE`, `REDIS_SENTINEL_NAME`, `REDIS_SENTINEL_PASSWORD`, `REDIS_PREFIX`, `REDIS_MIN_MESSAGE_LIFETIME`, `S3_REGION`, `S3_FORCE_PATH_STYLE`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `LOG_LEVEL`, `SHUTDOWN_DRAIN_MS`, `USE_Y_NATIVE` | the same with `YHUB_` in front |
-  | `PORT`, `UWS_HTTP_MAX_HEADERS_SIZE` | unchanged: PaaS platforms set `PORT`, and uWebSockets.js reads the other itself |
+  ([README](README.md#s3-persistence-s3persistencev1), [`src/plugins/s3.js`](src/plugins/s3.js), [`bin/env-conf.js`](bin/env-conf.js))
 
-  - **We recommend one url per connection**, with the host, the port and the credentials in it, as before. **A part fills in what the url leaves out, and a part that disagrees with the url stops yhub**: `YHUB_REDIS_URL=redis://cache` with `YHUB_REDIS_PORT=6380` connects to `cache:6380`; a url that names another port is an error. So a port can be written once, where compose and yhub both read it. Tools that accept both usually let one of them win silently (libpq the connection string, Spring Boot the url). Without a url, `_HOST`, `_PORT`, `_USERNAME` and `_PASSWORD` make one.
-  - **No configured url keeps the credentials.** yhub takes them out of the url and hands them to the clients only in a function (a node-redis `credentialsProvider`, a postgres.js `password` function, the S3 SDK's `credentials` provider), so `yhub.conf` and the logged urls carry none, and no error message names a password. The library still accepts credentials in `redis.url` and `postgres`.
-  - **A `*_PORT` that holds a url stops yhub with a hint.** Kubernetes sets `<SERVICE>_PORT=tcp://<ip>:<port>` in every pod for every Service of the namespace, and a Service named `yhub-redis` sets `YHUB_REDIS_PORT`. Set `enableServiceLinks: false` in the pod spec of yhub ([DEPLOYMENT.md](DEPLOYMENT.md#5-full-environment-configuration)).
-  - **The variables of 0.11 are ignored.** An unrenamed `S3_YHUB_BUCKET` turns S3 persistence off, an unrenamed `REDIS_PREFIX` starts on an empty keyspace. `npm run dev:up` renames them in an existing `.env`.
-  - **Dev and tests:** `POSTGRES_TESTING` became `TEST_POSTGRES_DATABASE`, a database name on the server of `YHUB_POSTGRES_*`, `S3_YHUB_TEST_BUCKET` became `TEST_S3_BUCKET`, and `REDIS_CLUSTER_URL` / `REDIS_SENTINEL_URL` became `TEST_REDIS_CLUSTER_PORT_0` / `TEST_REDIS_SENTINEL_PORT_2`. The ports of the dev containers are `YHUB_REDIS_PORT`, `YHUB_POSTGRES_PORT` and `YHUB_S3_PORT`, each written once. The benchmark's processes read their connections from the environment: their arguments, which `ps` shows, carried the postgres password and the S3 secret key. ([`bin/env-conf.js`](bin/env-conf.js))
-- **`redis.taskDebounce` is now `worker.taskDebounce`.** Only the worker uses it: it decides when a task can be claimed and how often a worker looks for one. A `redis.taskDebounce` is ignored like any unknown key, so the worker falls back to the default of 120 seconds. The bin scripts read it from `YHUB_WORKER_TASK_DEBOUNCE`, as above.
-- **The library reads no environment variable.** `createYHub(conf)` takes everything from its config, and only the bin scripts read the environment (`bin/env-conf.js`). What third-party code reads itself is unchanged and listed in [`.env.template`](.env.template): `UWS_HTTP_MAX_HEADERS_SIZE`, the AWS SDK's `AWS_*`, postgres.js's `PG*`.
-  - **Log level:** set the exported `logger.level` (`import { logger } from '@y/hub'`). The compute threads take over the level the logger has when they start. `LOG_LEVEL` (now `YHUB_LOG_LEVEL`) is read by the bin scripts only.
-  - **Native merge:** the experimental merge with the native yrs binding is the config's `useYNative: true`. `USE_Y_NATIVE` (now `YHUB_USE_Y_NATIVE`) is read by the bin scripts only.
+#### HTTP and JavaScript API
+
+- **`GET /api/updated/v1`: the cursor is `<ms>-<seq>`, and `limit` is exact.** Every org now gets a learn clock of its own; the orgs of one report used to share a millisecond. So a page holds at most `limit` orgs (it used to run past `limit` to the end of a millisecond), and `next` is a string like `1764547200000-12` instead of a number. `since` takes that string, and still takes a plain number of ms, which is read as `<ms>-0`: a cursor stored before the upgrade goes on where it was. `yhub.stream.getUpdatedOrgs` takes and returns the same strings. `bin/migrate-redis.js` rewrites the stamps of `<prefix>:org_updated:{orgs}`. `GET /api/updated/v1/{org}` is unchanged. ([API docs](API.md#updated-orgs), [`src/redis/global.js`](src/redis/global.js))
+- **An org name is a nonempty string.** `$docRef` refuses an empty `org`, and an empty name in a global `orgs` grant is rejected like any malformed permission. The keys of an org named `''` could not share a slot. A route never received one: a path with an empty `{org}` segment matches no route (`404`).
+- **`yhub.stream`:** `getTime(org)` takes the org whose clock it reads. `getMessages` takes only `{ docRef, clock }` pairs (no stream names), reads each document with a call of its own and no longer takes the `redisClient` / `blocking` options; its entries have no `streamName`. `addMessage` no longer accepts `awareness:v1`: code that wrapped it to observe writes still sees every stream write, but no presence. Gone: `workerStreamName`, `workerGroupName`, `compactionDisabledSetName`, `redisSubscriptions`, `subs`, `subUpdates`, `claimTasks`, `renewTasks`. `getPendingTasksSize`, `getActiveStreams` and `getDisabledCompactionDocRefs` now scan the keyspace. `yhub.getDoc` returns `awarenessClock` next to `awareness`.
 
 ### New Features
 
-- **Redis Cluster.** `redis.mode: 'cluster'` (`YHUB_REDIS_MODE=cluster`) connects to a cluster through `redis.url`: one node, or an array of nodes (separated by commas in `YHUB_REDIS_URL`) that yhub asks one after the other, so a process starts while some of them are unreachable. An org's keys live in one slot, so the orgs spread over the shards; the global indexes live in the slot of `{orgs}`. [DEPLOYMENT.md](DEPLOYMENT.md#redis-cluster) lists what to configure (`cluster-require-full-coverage no`, `CLUSTER MIGRATESLOTS` for moving slots) and what a failover costs. The test suite runs against a three-primary cluster with `npm run test:cluster`.
-- **Redis Sentinel.** `redis.mode: 'sentinel'` (`YHUB_REDIS_MODE=sentinel`) connects to a primary that sentinels watch: `redis.url` names one sentinel, or an array of them (separated by commas in `YHUB_REDIS_URL`), and `redis.sentinelName` (`YHUB_REDIS_SENTINEL_NAME`) the master. yhub follows a failover by itself. [DEPLOYMENT.md](DEPLOYMENT.md#redis-sentinel) says what a failover does to connected clients and what yhub does not see in this mode. The test suite runs against a primary, a replica and three sentinels with `npm run test:sentinel`.
+- **Redis Cluster.** `redis.mode: 'cluster'` (`YHUB_REDIS_MODE=cluster`) connects to a cluster through `redis.url`: one node, or an array of nodes (separated by commas in `YHUB_REDIS_URL`) that yhub asks one after the other, so a process starts while some of them are unreachable. An org's keys live in one slot, so the orgs spread over the shards; the global indexes live in the slot of `{orgs}`. [DEPLOYMENT.md](DEPLOYMENT.md#redis-cluster) lists what to configure (`cluster-require-full-coverage no`, `CLUSTER MIGRATESLOTS` for moving slots) and what a failover costs.
+- **Redis Sentinel.** `redis.mode: 'sentinel'` (`YHUB_REDIS_MODE=sentinel`) connects to a primary that sentinels watch: `redis.url` names one sentinel, or an array of them (separated by commas in `YHUB_REDIS_URL`), and `redis.sentinelName` (`YHUB_REDIS_SENTINEL_NAME`) the master. yhub follows a failover by itself. [DEPLOYMENT.md](DEPLOYMENT.md#redis-sentinel) says what a failover does to connected clients and what yhub does not see in this mode.
+
+### Dependencies
+
+- `@y/y` `^14.0.0-rc.30` (was `^14.0.0-rc.29`).
+- `redis` (node-redis) `^6.4.0` (was `^5.10.0`), see Requirements.
+- `@aws-sdk/client-s3` replaces `minio`, see S3 plugin.
+
+### Development
+
+- **The test suite also runs against a Redis Cluster and against Sentinel.** `npm run test:cluster` runs it against three primaries, `npm run test:sentinel` against a primary, a replica and three sentinels. CI runs all three modes.
+- **Renamed variables:** `POSTGRES_TESTING` became `TEST_POSTGRES_DATABASE`, a database name on the server of `YHUB_POSTGRES_*`, and `S3_YHUB_TEST_BUCKET` became `TEST_S3_BUCKET`. The cluster and sentinel runs read `TEST_REDIS_CLUSTER_PORT_0` / `TEST_REDIS_SENTINEL_PORT_2`. The ports of the dev containers are `YHUB_REDIS_PORT`, `YHUB_POSTGRES_PORT` and `YHUB_S3_PORT`, each written once. `npm run dev:up` renames the variables of 0.11 in an existing `.env`.
+- **The benchmark's processes read their connections from the environment.** Their arguments, which `ps` shows, carried the postgres password and the S3 secret key. ([`bin/env-conf.js`](bin/env-conf.js))
 
 ## [0.11.0]
 

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+..
+
+## [0.12.0]
+
 > **Upgrading:** this release cannot run next to 0.11, because the redis keys changed. Update the
 > configuration first, then stop every server and worker, migrate redis and start the new release.
 >

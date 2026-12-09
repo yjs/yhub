@@ -5,7 +5,7 @@ import * as object from 'lib0/object'
 import * as promise from 'lib0/promise'
 import * as utils from './utils.js'
 import * as keys from '../src/redis/keys.js'
-import { migrate } from '../src/redis/migrate.js'
+import { migrate, pageSize } from '../src/redis/migrate.js'
 
 /**
  * `bin/migrate-redis.js`: the keys of a 0.11 deployment - seeded here by hand, on a prefix of its
@@ -47,21 +47,21 @@ export const testMigrateFromTheOldLayout = async _tc => {
     await redis.xAdd(worker, '*', { compact: room(docid) })
     await redis.xReadGroup(worker, 'pending', { key: worker, id: '>' }, { COUNT: 1 })
   }
-  // a document with content, presence and an auth check
+  // a document with content, presence and an auth check, over three pages of the migration's reads
   await enqueue('kept')
   await add(room('kept'), utils.createUpdateMessage('migrated'))
-  await add(room('kept'), presence)
+  for (let i = 0; i < 2 * pageSize; i++) await add(room('kept'), presence)
   await add(room('kept'), utils.nopMessage)
-  // a document with presence only
+  // a document with presence only, over two pages
   await enqueue('presence')
-  await add(room('presence'), presence)
+  for (let i = 0; i <= pageSize; i++) await add(room('presence'), presence)
   // a document with compaction off: no task
   await add(room('off'), utils.createUpdateMessage('off'))
   await redis.sAdd(`${prefix}:compaction_disabled`, room('off'))
   // a quarantined stream
   const quarantined = `${prefix}:quarantine_room:${keys.uriEncode(org)}:kept:main:q1`
   await add(quarantined, utils.createUpdateMessage('quarantined'))
-  await add(quarantined, presence)
+  for (let i = 0; i <= pageSize; i++) await add(quarantined, presence)
   await redis.set(`${prefix}:cache:${keys.uriEncode(org)}:kept:main:changeset:`, 'cached')
   // the org index: learn stamps in ms, and the orgs of one flush share one
   const learned = 1700000000000

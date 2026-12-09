@@ -194,17 +194,49 @@ What to know before running with sentinels:
 
 ### Upgrading from 0.11
 
-The Redis keys changed, and the two layouts do not work together. The upgrade is stop-the-world:
+The Redis keys changed, and the two layouts do not work together. The upgrade is stop-the-world.
+What PostgreSQL and S3 hold needs no migration. What only Redis holds moves to the new keys with
+`bin/migrate-redis.js`: the updates that no worker has persisted yet, the quarantines, the
+documents with compaction off and the index of `GET /updated/v1`.
+
+**`bin/migrate-redis.js`** reads the Redis connection like the servers do (`YHUB_REDIS_URL` or its
+parts, see [`.env.template`](.env.template)) and `YHUB_REDIS_PREFIX`:
+
+```bash
+npm run start:migrate-redis                     # in a checkout of this repository, reads .env
+node node_modules/@y/hub/bin/migrate-redis.js   # where @y/hub is installed as a dependency
+```
+
+It renames the document streams and quarantines, moves the tasks into per-org queues, drops
+presence from the streams, rewrites the stamps of the updated-orgs index (a cursor of
+`GET /updated/v1` stays valid) and drops the response cache. It logs what it moved and exits with
+0. It exits with 1 if it could not migrate a key, which happens when the new release wrote that key
+first. A second run finds nothing to do, and a run that broke off can be run again.
+
+**If the migration fails, every update that is not yet persisted in PostgreSQL and S3 may be
+lost.** Take a snapshot of Redis before it (for example with `BGSAVE`): restored, it lets you start
+0.11 again.
+
+#### Migrate (suggested)
 
 1. Stop every server and worker of the old release.
-2. Run `npm run start:migrate-redis` (`bin/migrate-redis.js`, with `YHUB_REDIS_URL` and
-   `YHUB_REDIS_PREFIX` set) once. It renames the document streams and quarantines, moves the tasks
-   into per-org queues, drops presence from the streams, rewrites the stamps of the updated-orgs
-   index (a cursor of `GET /updated/v1` stays valid) and drops the response cache. It exits with 1
-   if it could not migrate a key. A second run finds nothing to do, and a run that broke off can be
-   run again.
+2. Run `bin/migrate-redis.js` once.
 3. Start the new release. If you lowered `YHUB_REDIS_MIN_MESSAGE_LIFETIME`, set it to at least 20000
    for the servers first: with less, every reconnect to Redis closes a server's websockets.
+
+#### Persist first, then migrate (longer downtime)
+
+The workers of 0.11 can persist every active stream before the migration, so that it no longer
+moves updates that exist only in Redis:
+
+1. Stop every server of the old release, and keep its workers running.
+2. Wait until `XLEN <prefix>:worker` answers 0. A worker then has persisted and removed every
+   stream of a document with compaction on. That takes about two `taskDebounce`, or one
+   `taskDebounce` plus `minMessageLifetime` if that is longer.
+3. Stop the workers, and run `bin/migrate-redis.js` once. What it moves then is the quarantines,
+   the streams of documents with compaction off (no worker persists those) and the index of
+   `GET /updated/v1`.
+4. Start the new release, as above.
 
 The standalone Docker image runs the migration by itself each time it starts, before y/hub. A
 `/data` volume that 0.11 wrote needs nothing else.

@@ -5,9 +5,14 @@
 > **Upgrading:**
 >
 > - **Stop the world, then migrate redis.** The redis keys changed and the two layouts do not work
->   together, so this release cannot be rolled out next to 0.11. Stop every server and worker, run
->   `npm run start:migrate-redis` (`bin/migrate-redis.js`) once, then start the new release. The
->   standalone Docker image does this by itself when it starts. See
+>   together, so this release cannot be rolled out next to 0.11. We suggest migrating what redis
+>   holds with `bin/migrate-redis.js`: stop every server and worker, run it once
+>   (`npm run start:migrate-redis` in a checkout, `node node_modules/@y/hub/bin/migrate-redis.js`
+>   where `@y/hub` is a dependency), then start the new release. **If the migration fails, every
+>   update that is not yet persisted in PostgreSQL and S3 may be lost**, so take a snapshot of redis
+>   first. With a longer downtime the 0.11 workers persist every active stream before the
+>   migration: stop the servers first, wait until `XLEN <prefix>:worker` answers 0, then stop the
+>   workers and migrate. The standalone Docker image migrates by itself when it starts. See
 >   [DEPLOYMENT.md](DEPLOYMENT.md#upgrading-from-011).
 > - **Node 26** is required. See Breaking Changes.
 > - **Redis 7.0 or later, or Valkey 7.2 or later** is required, for sharded pub/sub.

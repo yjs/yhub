@@ -63,17 +63,36 @@ const scan = async (client, pattern) => {
 }
 
 /**
- * Delete the awareness entries of the stream `key`.
+ * The entries that one read of a stream returns. A stream can hold gigabytes - a quarantine, a
+ * document with compaction off - and the migration holds one page of it in memory at a time.
+ *
+ * @internal
+ */
+export const pageSize = 100
+
+/**
+ * Delete the awareness entries of the stream `key`, one page after the other.
  *
  * @param {RedisClient} client
  * @param {string} key
  * @return {Promise<number>} the number of entries that are left
  */
 const stripAwareness = async (client, key) => {
-  const entries = /** @type {Array<{ id: Buffer, message: Record<string, Buffer> }>} */ (/** @type {unknown} */ (await client.withTypeMapping({ [redis.RESP_TYPES.BLOB_STRING]: Buffer }).xRange(key, '-', '+')) ?? [])
-  const awareness = entries.filter(entry => entry.message.m != null && buffer.decodeAny(/** @type {Uint8Array<ArrayBuffer>} */ (entry.message.m)).type === 'awareness:v1').map(entry => entry.id.toString())
-  for (let i = 0; i < awareness.length; i += 1000) await client.xDel(key, awareness.slice(i, i + 1000))
-  return entries.length - awareness.length
+  const reader = client.withTypeMapping({ [redis.RESP_TYPES.BLOB_STRING]: Buffer })
+  let left = 0
+  let start = '-'
+  /**
+   * @type {Array<{ id: Buffer, message: Record<string, Buffer> }>}
+   */
+  let entries
+  do {
+    entries = /** @type {any} */ (await reader.xRange(key, start, '+', { COUNT: pageSize })) ?? []
+    const awareness = entries.filter(entry => entry.message.m != null && buffer.decodeAny(/** @type {Uint8Array<ArrayBuffer>} */ (entry.message.m)).type === 'awareness:v1').map(entry => entry.id.toString())
+    if (awareness.length > 0) await client.xDel(key, awareness)
+    left += entries.length - awareness.length
+    if (entries.length > 0) start = `(${entries[entries.length - 1].id}`
+  } while (entries.length === pageSize)
+  return left
 }
 
 /**

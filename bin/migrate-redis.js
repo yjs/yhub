@@ -4,7 +4,9 @@
  * Migrate the redis keys of a 0.11 deployment to the current layout (see `src/redis/migrate.js`).
  * Run it once, after every server and worker of the old release has stopped and before the first
  * one of the new release starts. Like the other bin scripts, it reads the redis connection
- * (`YHUB_REDIS_URL`, or its parts) and `YHUB_REDIS_PREFIX`.
+ * (`YHUB_REDIS_URL`, or its parts) and `YHUB_REDIS_PREFIX`. If it fails, every update that is not
+ * yet persisted in PostgreSQL and S3 may be lost: DEPLOYMENT.md, "Upgrading from 0.11", says how
+ * to go about it.
  */
 
 import * as env from 'lib0/environment'

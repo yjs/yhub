@@ -1,12 +1,14 @@
 /**
  * The task queue of an org, `task:{<org>}`: one compact task per live document stream with
- * compaction enabled (proposals/document-stream.md §5). Every function here is one call on one
+ * compaction enabled (proposals/document-stream.md §5), and one presence task while the org has
+ * a presence index (proposals/presence-index.md §5). Every function here is one call on one
  * org's slot.
  *
- * A queue is a stream with one consumer group. A task is an entry `compact: <doc member>`. Every
- * task is in the group's pending list from the moment it is enqueued: the enqueue hands it to the
- * pseudo-consumer `pending`, and a worker takes it over with XCLAIM. The idle time of a pending
- * entry is therefore the time since the task was enqueued, claimed or last renewed.
+ * A queue is a stream with one consumer group. A task is an entry `compact: <doc member>` or
+ * `presence: ""`. Every task is in the group's pending list from the moment it is enqueued: the
+ * enqueue hands it to the pseudo-consumer `pending`, and a worker takes it over with XCLAIM. The
+ * idle time of a pending entry is therefore the time since the task was enqueued, claimed or
+ * last renewed.
  *
  * A queue is created by the first enqueue and deleted by the visit that finds it empty.
  */
@@ -43,6 +45,19 @@ export const luaEnqueue = `
     -- BUSYGROUP, the answer when the group exists, is ignored
     redis.pcall("XGROUP", "CREATE", queue, "${group}", "0", "MKSTREAM")
     redis.call("XADD", queue, "*", "compact", member)
+    redis.call("XREADGROUP", "GROUP", "${group}", "pending", "COUNT", 1, "STREAMS", queue, ">")
+  end
+`
+
+/**
+ * Lua: `enqueuePresence(queue)` adds the presence task of the org to `queue`, as `enqueue` adds
+ * a compact task. For the scripts of `presence.js`.
+ */
+export const luaEnqueuePresence = `
+  local function enqueuePresence(queue)
+    -- BUSYGROUP, the answer when the group exists, is ignored
+    redis.pcall("XGROUP", "CREATE", queue, "${group}", "0", "MKSTREAM")
+    redis.call("XADD", queue, "*", "presence", "")
     redis.call("XREADGROUP", "GROUP", "${group}", "pending", "COUNT", 1, "STREAMS", queue, ">")
   end
 `
@@ -150,6 +165,10 @@ export const visit = async (stream, org, free) => {
    */
   const undecodable = []
   reply[0].forEach(([id, fields]) => {
+    if (fields[0] === 'presence') {
+      tasks.push({ type: 'presence', org, redisClock: id })
+      return
+    }
     if (fields[0] !== 'compact') {
       log.warn({ org, id, task: fields }, 'found unknown task type, leaving it for another worker')
       return
@@ -214,13 +233,14 @@ export const discard = async (stream, org, ids) => {
 export const exists = async (stream, org) => await stream.redis.exists(keys.encodeTaskKey(org, stream.prefix)) === 1
 
 /**
- * The number of entries in the queue of `org`.
+ * The number of compact tasks in the queue of `org`. It reads every entry: a queue also holds
+ * the presence task, for as long as a websocket of the org is open.
  *
  * @internal
  * @param {Stream} stream
  * @param {string} org
  */
-export const size = (stream, org) => stream.redis.xLen(keys.encodeTaskKey(org, stream.prefix))
+export const size = async (stream, org) => (await stream.redis.xRange(keys.encodeTaskKey(org, stream.prefix), '-', '+') ?? []).filter(entry => entry.message.compact != null).length
 
 /**
  * One step of a scan for queues on one primary: the orgs whose queue it found among about 1,000

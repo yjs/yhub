@@ -1,6 +1,7 @@
 /**
- * The compaction worker (proposals/document-stream.md §5.4-§5.6): it finds the orgs that have
- * tasks, claims tasks, merges and persists their documents, and trims their streams.
+ * The worker (proposals/document-stream.md §5.4-§5.6): it finds the orgs that have tasks and
+ * claims tasks. For a compact task it merges and persists the document and trims its stream. For
+ * a presence task it checks the presence of the org (proposals/presence-index.md §5).
  *
  * `redis/global.js` and `redis/org-tasks.js` each hold calls on one slot. This module is the only
  * place where calls on two slots follow each other - the sequences in which other workers and
@@ -16,6 +17,7 @@ import * as time from 'lib0/time'
 import * as clock from './redis/clock.js'
 import * as global from './redis/global.js'
 import * as orgTasks from './redis/org-tasks.js'
+import { checkPresence } from './redis/presence.js'
 import { lastContentClock } from './stream.js'
 import { isKnownMessage } from './types.js'
 import { logger } from './logger.js'
@@ -39,11 +41,23 @@ const log = logger.child({ module: 'worker' })
  */
 
 /**
+ * @param {orgTasks.ClaimedTask} task
+ */
+const taskOrg = task => task.type === 'compact' ? task.docRef.org : task.org
+
+/**
+ * What a log line says about a task.
+ *
+ * @param {orgTasks.ClaimedTask} task
+ */
+const taskLabel = task => task.type === 'compact' ? { taskType: task.type, docRef: task.docRef } : { taskType: task.type, org: task.org }
+
+/**
  * A task is identified by its org and its id: an id is unique only within the queue of its org.
  *
  * @param {orgTasks.ClaimedTask} task
  */
-const inflightKey = task => `${task.redisClock}:${task.docRef.org}`
+const inflightKey = task => `${task.redisClock}:${taskOrg(task)}`
 
 /**
  * The interval of the worker: `taskDebounce` is the granularity at which work becomes claimable,
@@ -153,13 +167,15 @@ export const claimTasks = async (yhub, ctx, taskConcurrency) => {
       // worker was stopped during the step - the drain would not cover it, and the claimed tasks
       // are claimed again after taskDebounce.
       const tasks = claimed.filter(task => ctx.shouldRun && !inflight.has(inflightKey(task)))
-      tasks.length && log.info({ taskCount: tasks.length }, 'picked up tasks')
+      // a presence task comes back every taskDebounce, for every org with a websocket
+      const compactCount = tasks.filter(task => task.type === 'compact').length
+      compactCount && log.info({ taskCount: compactCount }, 'picked up tasks')
       tasks.forEach(task => {
         const key = inflightKey(task)
         const run = { started: time.getUnixTime(), task }
         inflight.set(key, run)
         runTask(yhub, task)
-          .catch(err => log.error({ err, docRef: task.docRef }, 'error processing task'))
+          .catch(err => log.error({ err, ...taskLabel(task) }, 'error processing task'))
           .finally(() => {
             // an abandoned run must not delete the entry of the run that replaced it
             inflight.get(key) === run && inflight.delete(key)
@@ -205,10 +221,10 @@ export const renewLeases = async (yhub, ctx, taskTimeout) => {
         // means the task is stuck where we can't kill it - waiting for a wedged s3 or postgres
         // socket - or spent the time across several compute calls, so all we can do is let go:
         // stop renewing, and the document is claimed by another worker after worker.taskDebounce.
-        log.error({ docRef: task.docRef, taskDurationMs: now - started }, 'task exceeded worker.taskTimeout, abandoning it')
+        log.error({ ...taskLabel(task), taskDurationMs: now - started }, 'task exceeded worker.taskTimeout, abandoning it')
         inflight.delete(key)
       } else {
-        map.setIfUndefined(idsByOrg, task.docRef.org, () => /** @type {Array<string>} */ ([])).push(task.redisClock)
+        map.setIfUndefined(idsByOrg, taskOrg(task), () => /** @type {Array<string>} */ ([])).push(task.redisClock)
       }
     })
     idsByOrg.forEach((ids, org) => {
@@ -224,18 +240,23 @@ export const renewLeases = async (yhub, ctx, taskTimeout) => {
 }
 
 /**
- * Compact the document of `task`: merge what is on its stream into the persisted document, store
- * it, and trim the stream - which completes the task.
+ * Run `task`. A compact task: merge what is on the document's stream into the persisted
+ * document, store it, and trim the stream - which completes the task. A presence task: check the
+ * presence of its org, without an event, a compute thread or the persistence.
  *
  * @internal
  * @param {YHub} yhub
  * @param {orgTasks.ClaimedTask} task
  */
 export const runTask = async (yhub, task) => {
-  if (task.type !== 'compact') return
   const { stream, persistence } = yhub
+  if (task.type === 'presence') {
+    await checkPresence(stream, task.org, task.redisClock)
+    log.debug(taskLabel(task), 'task completed')
+    return
+  }
   const events = yhub.conf.worker?.events
-  const taskLog = log.child({ taskType: task.type, docRef: task.docRef })
+  const taskLog = log.child(taskLabel(task))
   /**
    * @type {Error | null}
    */

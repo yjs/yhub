@@ -5,7 +5,8 @@
  *
  * This module is the composition root of `redis/`: it creates the redis instance with the scripts
  * of every module, and wires its pub/sub transport and the pull into `DocSubscriptions`. The design
- * is proposals/document-stream.md; `redis/keys.js` has the key layout.
+ * is proposals/document-stream.md, and proposals/presence-index.md for presence; `redis/keys.js`
+ * has the key layout.
  */
 
 // eslint-disable-next-line
@@ -22,6 +23,7 @@ import * as global from './redis/global.js'
 import { createRedis } from './redis/client.js'
 import { DocSubscriptions } from './redis/subscriptions.js'
 import { scripts as awarenessScripts, readAwareness } from './redis/awareness.js'
+import { scripts as presenceScripts } from './redis/presence.js'
 import { group, luaEnqueue, luaDequeue, scripts as orgTaskScripts, size as queueSize } from './redis/org-tasks.js'
 import { sanitizeRedisClock, isSmallerRedisClock, maxRedisClock, redisClockToMs, timeReplyToMs } from './redis/clock.js'
 import { logger } from './logger.js'
@@ -343,7 +345,7 @@ export class Stream {
      *
      * @internal
      */
-    this.instance = createRedis(config, { ...scripts, ...global.scripts, ...orgTaskScripts, ...awarenessScripts })
+    this.instance = createRedis(config, { ...scripts, ...global.scripts, ...orgTaskScripts, ...awarenessScripts, ...presenceScripts })
     this.redis = this.instance.client
     /**
      * Ms between the pings on the pub/sub connections (see `redis/pubsub.js`), read when the
@@ -385,7 +387,8 @@ export class Stream {
   }
 
   /**
-   * The number of compact tasks of all orgs - a scan over every key.
+   * The number of compact tasks of all orgs - a scan over every key, and a read of every queue.
+   * The presence tasks do not count: an org has one for as long as a websocket is open.
    *
    * @return {Promise<number>}
    */

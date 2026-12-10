@@ -300,7 +300,7 @@ export const testStreamBatchEncodedOnce = async tc => {
      */
     const sent = []
     const ws = /** @type {any} */ ({ send: (/** @type {Uint8Array} */ m) => { sent.push(m); return 1 }, getBufferedAmount: () => 0 })
-    const user = new WSUser(yhub, ws, defaultDocRef, normalizeDocumentPermissions({ type: 'permissions:document:v1', ydoc: '-r--', awareness }), null, true, [])
+    const user = new WSUser(yhub, ws, defaultDocRef, normalizeDocumentPermissions({ type: 'permissions:document:v1', ydoc: '-r--', awareness }), null, true, [], true)
     return { user, sent }
   }
   const a = createUser('-r--')

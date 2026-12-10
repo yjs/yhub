@@ -305,7 +305,15 @@ export const $compactTask = s.$({
   docRef: $docRef
 })
 
-export const $task = $compactTask
+/**
+ * The task of an org with connections: check its presence (see `redis/presence.js`).
+ */
+export const $presenceTask = s.$({
+  type: s.$literal('presence'),
+  org: s.$string
+})
+
+export const $task = s.$union($compactTask, $presenceTask)
 
 /**
  * @typedef {s.Unwrap<typeof $task>} Task

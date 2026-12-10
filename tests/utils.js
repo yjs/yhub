@@ -109,7 +109,7 @@ export const redisEnv = {
  * Port for an additional test hub. Every test that spins up its own hub must use a distinct
  * `n`, so that concurrent test runs in other worktrees never collide.
  *
- * @param {number} n - 1-12, -1 or -2
+ * @param {number} n - 1-16, -1 or -2
  */
 export const testHubPort = n => yhubPort + n
 
@@ -357,12 +357,29 @@ export const quarantineKey = (docRef, qid, hub = yhub) => keys.encodeQuarantineK
 export const streamEntries = async (docRef, hub = yhub) => (await yhub.stream.redis.xRange(streamKey(docRef, hub), '-', '+')) ?? []
 
 /**
- * The entries of the task queue of `org`.
+ * Every entry of the task queue of `org`.
+ *
+ * @param {string} org
+ * @param {import('../src/index.js').YHub} hub
+ */
+const queueEntries = async (org, hub) => (await yhub.stream.redis.xRange(keys.encodeTaskKey(org, hub.stream.prefix), '-', '+')) ?? []
+
+/**
+ * The entries of the task queue of `org`, without its presence task: an org has one for as long
+ * as a websocket is open, and until the worker emptied its presence index.
  *
  * @param {string} [org]
  * @param {import('../src/index.js').YHub} [hub]
  */
-export const taskEntries = async (org = defaultOrg, hub = yhub) => (await yhub.stream.redis.xRange(keys.encodeTaskKey(org, hub.stream.prefix), '-', '+')) ?? []
+export const taskEntries = async (org = defaultOrg, hub = yhub) => (await queueEntries(org, hub)).filter(e => e.message.presence == null)
+
+/**
+ * The presence tasks in the queue of `org`.
+ *
+ * @param {string} [org]
+ * @param {import('../src/index.js').YHub} [hub]
+ */
+export const presenceTasks = async (org = defaultOrg, hub = yhub) => (await queueEntries(org, hub)).filter(e => e.message.presence != null)
 
 /**
  * The id of the compact task of `docRef`, if it has one.
@@ -374,15 +391,17 @@ export const taskEntries = async (org = defaultOrg, hub = yhub) => (await yhub.s
 export const findTask = async (docRef, hub = yhub) => (await taskEntries(docRef.org, hub)).find(e => e.message.compact === keys.encodeDocMember(docRef))?.id
 
 /**
- * The pending entries of the task queue of `org`: who holds each task, and for how long. None
- * while the queue does not exist.
+ * The pending entries of the task queue of `org`, without its presence task: who holds each
+ * task, and for how long. None while the queue does not exist.
  *
  * @param {string} [org]
  * @param {import('../src/index.js').YHub} [hub]
  */
 export const pendingTasks = async (org = defaultOrg, hub = yhub) => {
   const taskKey = keys.encodeTaskKey(org, hub.stream.prefix)
-  return await yhub.stream.redis.exists(taskKey) === 1 ? yhub.stream.redis.xPendingRange(taskKey, taskGroup, '-', '+', 100) : []
+  if (await yhub.stream.redis.exists(taskKey) !== 1) return []
+  const presence = new Set((await presenceTasks(org, hub)).map(e => e.id))
+  return (await yhub.stream.redis.xPendingRange(taskKey, taskGroup, '-', '+', 100)).filter(p => !presence.has(p.id))
 }
 
 /**
@@ -429,9 +448,10 @@ export const createUpdateMessage = content => {
   return { type: 'ydoc:update:v1', update, contentmap }
 }
 
-// Start without documents and tasks. The streams are deleted without their trim script, so their
-// index members go too. The org indexes stay: they keep the orgs of earlier runs.
-for (const kind of ['doc', 'quarantine', 'doc_updated', 'task', 'compaction_disabled']) {
+// Start without documents, tasks and presence. The streams are deleted without their trim script,
+// so their index members go too - and the queues with their presence tasks, so the presence
+// indexes go as well. The org indexes stay: they keep the orgs of earlier runs.
+for (const kind of ['doc', 'quarantine', 'doc_updated', 'task', 'compaction_disabled', 'presence', 'presence_docs']) {
   await deleteKeys(`${yhub.stream.prefix}:${kind}:{*`)
 }
 await yhub.stream.redis.del(yhub.stream.nextTaskKey)

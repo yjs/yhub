@@ -42,10 +42,18 @@ Configure Redis / Valkey with the `volatile-lru` eviction policy:
 maxmemory-policy volatile-lru
 ```
 
-y/hub sets an expiry only on cached HTTP API responses and on presence
-(awareness), which clients send again every 15 seconds. Update streams, task
-queues and the org indexes are written without a TTL, so `volatile-lru` reclaims
-memory from the cache and from presence while leaving them untouched.
+y/hub sets an expiry only on cached HTTP API responses, on presence
+(awareness), which clients send again every 15 seconds, and on the connections
+of a document (`<prefix>:presence:{<org>}:...`, see
+[`yhub.getPresence`](API.md#yhubgetpresenceorg-opts)), which the servers write
+again every 15 seconds. Update streams, task queues and the org indexes are
+written without a TTL, so `volatile-lru` reclaims memory from the cache, from
+presence and from the connections while leaving them untouched.
+
+`<prefix>:presence_docs:{<org>}`, the list of an org's documents with
+connections, has no TTL either. The workers empty it: about a minute after the
+last websocket of an org closed, the org has no such key (see
+[Run the Worker](#7-run-the-worker)).
 
 Do **not** use `allkeys-lru`, `allkeys-lfu`, or `allkeys-random` — these evict
 update streams, which causes **data loss**.
@@ -463,6 +471,31 @@ npm run start:worker
 
 Run at least one worker instance. Multiple workers can run in parallel for
 higher throughput.
+
+The workers also keep the record of who is connected to which document
+([`yhub.getPresence`](API.md#yhubgetpresenceorg-opts)) right. An org with an open
+websocket has one `presence` task in its queue `<prefix>:task:{<org>}`, and every
+`YHUB_WORKER_TASK_DEBOUNCE` a worker checks the org with it: it removes the
+connections that a server left behind when it died, and forgets the documents
+that emptied more than `YHUB_REDIS_MIN_MESSAGE_LIFETIME` ago. So an org costs one
+visit per `YHUB_WORKER_TASK_DEBOUNCE` for as long as one websocket to it is open,
+also when nothing is written. Once everybody left, the worker removes the record,
+the task and the queue: with the defaults of the bin scripts (10 s and 60 s)
+about one and a half minutes after the last close, and about two and a half
+after a server died. While no worker runs, the record stays. It lists
+documents, not users: who is connected expires by itself after 60 seconds.
+
+**Upgrade the workers before the servers.** Only a server of this release
+enqueues a `presence` task. A worker of 0.12 does not know the type: it leaves
+the task in the queue and logs `found unknown task type, leaving it for another
+worker` every `YHUB_WORKER_TASK_DEBOUNCE`, once per org with an open websocket,
+until a worker of this release takes the task. Where one process runs both
+(`bin/yhub.js`), that lasts as long as the rolling upgrade.
+
+**Going back to 0.12:** stop the servers of this release first, and its workers
+once no key matches `<prefix>:presence_docs:*`. A worker of 0.12 never removes
+that key, nor the `presence` task, and logs the warning above for as long as the
+task exists.
 
 ---
 

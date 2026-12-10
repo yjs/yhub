@@ -13,6 +13,7 @@ import * as versions from './versions.tests.js'
 import * as stream from './stream.tests.js'
 import * as subscriptions from './subscriptions.tests.js'
 import * as worker from './worker.tests.js'
+import * as presence from './presence.tests.js'
 import * as permissions from './permissions.tests.js'
 import * as permissionsEnforcement from './permissionsEnforcement.tests.js'
 import * as logger from './logger.tests.js'
@@ -36,6 +37,7 @@ runTests({
   stream,
   subscriptions,
   worker,
+  presence,
   api,
   customApi,
   cors,

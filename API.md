@@ -25,13 +25,14 @@ Optionally, you may fork the document to a branch, which users can use for
 implementing suggestions. Branched documents have a gc'd version and a non-gc'd
 version as well.
 
-* `ws://{host}/api/ws/v1/{org}/{docid}` parameters: `{ gc?: boolean, branch?: string, customAttributions?: string }`
+* `ws://{host}/api/ws/v1/{org}/{docid}` parameters: `{ gc?: boolean, branch?: string, customAttributions?: string, presence?: boolean }`
   * `gc=true` (default): standard garbage-collected document
   * `gc=false`: full document history which can be used to reconstruct editing history.
   * `branch="main"`: (default) The default branch-name if not specified otherwise. Omitting
     `?branch` selects it; a present-but-empty `?branch=` is refused with `400 invalid branch`.
   * `branch=string`: Optionally, define a custom branch. Changes won't be automatically synced with other branches.
   * `customAttributions=string`: optional comma-separated `key:value` pairs (e.g. `source:ai,model:gpt4`). All updates sent through this connection will include these custom attributions in the contentmap, stored as `insert:<key>` / `delete:<key>` attribution attributes alongside the standard ones.
+  * `presence=false`: the connection is not listed by [`yhub.getPresence`](#yhubgetpresenceorg-opts). Without the parameter, or with any other value, it is.
 
 The initial sync starts with the client's sync step 1, which `@y/websocket` sends on connect;
 every message a client sends before it is ignored. Until its initial sync a connection misses
@@ -70,6 +71,13 @@ property of an awareness state, and a client's own value is overwritten. A clien
 another client id's state, but that state then carries the writer's `userid`, so nobody can appear
 as another user. A state that is not a JSON object (`setLocalState('online')`, an array) has
 nowhere to hold the `userid` and is replaced by `{ userid }`.
+
+Who is connected: next to awareness, and independent of it, the server records which users are
+connected to which documents: every websocket of an authenticated user, from the moment it opens
+until it closes, whether or not it ever sent an awareness state.
+[`yhub.getPresence`](#yhubgetpresenceorg-opts) reads that. A connection that connects with
+`presence=false` is not recorded, and neither is an anonymous one. The parameter is read at the
+upgrade, like `gc`, and holds for the life of the socket.
 
 ### Errors
 
@@ -1875,6 +1883,96 @@ persistence plugins for deletion — not that every byte has already left the st
 may defer (`S3PersistenceV1` does, to let concurrent readers finish). Rows are always dropped before
 the assets they point at, so an interrupted purge leaves an orphaned object, never a reference to a
 missing one.
+
+#### `yhub.getPresence(org, opts?)`
+
+```ts
+yhub.getPresence(
+  org: string,
+  opts?: { docs?: Array<{ docid: string, branch: string }>, since?: string }
+): Promise<{
+  docs: Array<{ docid: string, branch: string, userids: Array<string> }>,
+  next?: string,
+  full?: boolean
+}>
+```
+
+Which users are connected to which documents of `org`, by `userid`. A user is present in a
+document while a websocket that is authenticated as that user is connected to it. Awareness plays
+no part: a connection that never sent a state is listed. Not listed are a connection that
+connected with `presence=false`, an anonymous connection, a REST request (also a `PATCH` that
+writes awareness) and an [agent](#yhubagenttaskdocref-opts-handler).
+
+* **With `docs`:** one entry per document that was asked for, in that order. `userids` is empty if
+  nobody is present. The answer has no `next` and no `full`. The cost follows the list, not the
+  size of the org.
+* **Without options:** every document of the org in which somebody is present. `full` is `true`.
+* **With `since`:** the documents whose presence changed after it, each with everybody who is
+  present. A document that emptied has no `userids`. If the changes cannot answer the cursor,
+  `full` is `true` and the answer is every document in which somebody is present: whatever the
+  caller held before is void. That is the case for a cursor older than `redis.minMessageLifetime`,
+  for one that Redis never handed out, and after Redis lost its record.
+* **`next`** is the `since` of the next call: a string to store and hand back, not a time.
+* A user with two tabs on a document is listed once. The answer holds `userid`s and nothing else:
+  no connection ids, no count, no times.
+* The method works in every process, also in one that runs only a worker.
+
+```js
+// the people in the documents of a search result
+const docs = hits.map(({ docid }) => ({ docid, branch: 'main' }))
+const present = await yhub.getPresence(org, { docs })
+```
+
+```js
+// follow an org
+/** @type {Map<string, Array<string>>} document → userids */
+const present = new Map()
+let since
+const poll = async () => {
+  const { full, docs, next } = await yhub.getPresence(org, { since })
+  if (full) present.clear()
+  docs.forEach(({ docid, branch, userids }) => {
+    const doc = `${docid}:${branch}`
+    userids.length > 0 ? present.set(doc, userids) : present.delete(doc)
+  })
+  since = next
+}
+```
+
+**How current the answer is.** A server renews its connections every 15 seconds, and a connection
+is present while its last renewal is at most 30 seconds old (the `outdatedTimeout` of
+`@y/protocols/awareness`).
+
+* An open and a close are in the next answer.
+* The users of a server that died leave an answer for `docs`, and an answer with `full`, 30 seconds
+  after its last renewal.
+* A caller that follows with `since` is told once a worker checked the org: 60 seconds after that
+  renewal at the earliest, and `worker.taskDebounce` later at the latest. Until then it holds the
+  users of the dead server.
+* A server that stalls for more than 15 seconds, or cannot reach Redis for that long, loses its
+  users from the answers until its next renewal, which is announced to a caller with `since`.
+
+**There is no permission.** The method is for the code of whoever runs the hub, and there is no
+REST endpoint. What that code owes the users:
+
+* y/hub records who is connected to which document in every deployment, whether or not
+  `getPresence` is called. There is no option that turns it off. Whoever runs the hub is the
+  controller of that data, or processes it for one.
+* Tell the users, and give them a way out: a client that connects with `presence=false` is not
+  listed. An operator who has no use for presence has every client send it. The servers then
+  write nothing.
+* Show a user only the documents that user may open, for example by passing the answer through
+  [`yhub.auth.filterAuthorizedDocuments`](#batch-checks-filterauthorizeddocuments). An answer for
+  a whole org tells who works on which document, also on the ones a viewer cannot open.
+* Where the users are employees: involve the works council, the CSE or the unions before the
+  answer is used, and make a data protection impact assessment if it is used to oversee people.
+* Whoever stores the answers builds a history of who read what. That is a purpose of its own, with
+  its own legal basis and its own retention.
+* The same holds for what y/hub logs already: one info line per websocket that connects or closes,
+  with `userid`, document and IP address. How long those lines are kept is the operator's decision.
+
+The design, its measurements and the legal reading behind these notes are in
+[proposals/presence-index.md](proposals/presence-index.md).
 
 #### `yhub.agentTask(docRef, opts, handler)`
 

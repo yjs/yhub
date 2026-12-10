@@ -12,9 +12,11 @@
  *   <p>:doc:{<org>}:<docid>:<branch>               stream   the document stream
  *   <p>:aw:{<org>}:<docid>:<branch>                hash     awareness: clientid → `<clock>:<state json>`
  *   <p>:aw_updated:{<org>}:<docid>:<branch>        zset     awareness: clientid → stamp of its last change
+ *   <p>:presence:{<org>}:<docid>:<branch>          zset     presence: connection → ms of its last heartbeat
+ *   <p>:presence_docs:{<org>}                      zset     presence: doc member → stamp of its last change
  *   <p>:notify:{<org>}:<docid>:<branch>            channel  notifications (sharded pub/sub)
  *   <p>:doc_updated:{<org>}                        zset     doc member → ms of its last change
- *   <p>:task:{<org>}                               stream   the org's compact tasks
+ *   <p>:task:{<org>}                               stream   the org's tasks: compact, presence
  *   <p>:compaction_disabled:{<org>}                set      doc members with compaction off
  *   <p>:quarantine:{<org>}:<docid>:<branch>:<qid>  stream   a quarantined document stream
  *   <p>:cache:{<org>}:<docid>:<branch>:…           string   a cached api response
@@ -124,6 +126,23 @@ export const encodeAwarenessKey = (docRef, prefix) => `${prefix}:aw:${docPath(do
 export const encodeAwarenessUpdatedKey = (docRef, prefix) => `${prefix}:aw_updated:${docPath(docRef)}`
 
 /**
+ * The connections to `docRef` - see `presence.js`.
+ *
+ * @param {DocRef} docRef
+ * @param {string} prefix
+ */
+export const encodePresenceKey = (docRef, prefix) => `${prefix}:presence:${docPath(docRef)}`
+
+/**
+ * The documents of `org` with connections, and when their presence last changed - see
+ * `presence.js`.
+ *
+ * @param {string} org
+ * @param {string} prefix
+ */
+export const encodePresenceDocsKey = (org, prefix) => `${prefix}:presence_docs:${orgTag(org)}`
+
+/**
  * The sharded pub/sub channel that announces every write to `docRef`.
  *
  * @param {DocRef} docRef
@@ -144,8 +163,8 @@ export const encodeNotifyChannel = (docRef, prefix) => `${prefix}:notify:${docPa
 export const encodeDocUpdatedKey = (org, prefix) => `${prefix}:doc_updated:${orgTag(org)}`
 
 /**
- * The doc member: how a document is named inside its org. It is the member of `doc_updated` and
- * of `compaction_disabled`, and the payload of a compact task.
+ * The doc member: how a document is named inside its org. It is the member of `doc_updated`, of
+ * `compaction_disabled` and of `presence_docs`, and the payload of a compact task.
  *
  * @param {DocRef} docRef
  */
@@ -164,7 +183,8 @@ export const decodeDocMember = member => {
 }
 
 /**
- * The task queue of `org`: one compact task per live stream with compaction enabled.
+ * The task queue of `org`: one compact task per live stream with compaction enabled, and one
+ * presence task while the org has a `presence_docs`.
  *
  * @param {string} org
  * @param {string} prefix

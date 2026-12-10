@@ -4,6 +4,8 @@ import * as decoding from 'lib0/decoding'
 import * as f from 'lib0/function'
 import * as object from 'lib0/object'
 import * as promise from 'lib0/promise'
+import * as random from 'lib0/random'
+import * as array from 'lib0/array'
 import * as Y from '@y/y'
 import * as s from 'lib0/schema'
 import * as protocol from './protocol.js'
@@ -15,7 +17,9 @@ import { originAllowed, resolveCors } from './cors.js'
 import { parseCustomAttributionsParam } from './builtin-api.js'
 import { endpointPermission } from './permissions.js'
 import { isComputeQueueFull } from './compute.js'
+import { outdatedTimeout } from '@y/protocols/awareness'
 import { writeAwareness, removeAwareness, encodeAwarenessUpdate } from './redis/awareness.js'
+import { encodeConnection, writePresence, renewPresence } from './redis/presence.js'
 import { logger } from './logger.js'
 
 const log = logger.child({ module: 'ws' })
@@ -100,6 +104,12 @@ export class YHubServer {
      * @type {Set<WSUser>}
      */
     this.users = new Set()
+    /**
+     * The heartbeat of presence, from the moment the server listens until it is destroyed.
+     *
+     * @type {ReturnType<typeof setInterval>|null}
+     */
+    this.heartbeatInterval = null
     this.isDestroyed = false
   }
 
@@ -114,12 +124,26 @@ export class YHubServer {
   async destroy ({ drainMs = 0 } = {}) {
     if (this.isDestroyed) return
     this.isDestroyed = true
+    this.heartbeatInterval !== null && clearInterval(this.heartbeatInterval)
     this.listenSocket !== null && uws.us_listen_socket_close(this.listenSocket)
     this.users.forEach(user => user.close(wsCloseDraining, 'server shutting down'))
     await waitUntil(drainMs, () => this.users.size === 0)
     this.uwsApp.close()
   }
 }
+
+/**
+ * The heartbeat of presence (see `redis/presence.js`): renew the connections of `server` that
+ * presence lists, with one call per document. A round that fails is logged, and nothing is
+ * retried: the next round sends the same again.
+ *
+ * @internal
+ * @param {YHubServer} server
+ */
+export const heartbeat = server => renewPresence(
+  server.yhub.stream,
+  array.from(server.users).flatMap(user => user.presence === null ? [] : [{ docRef: user.docRef, connection: user.presence }])
+).catch(err => log.error({ err }, 'error renewing presence'))
 
 /**
  * @param {import('./index.js').YHub} yhub
@@ -154,10 +178,18 @@ export const createYHubServer = async (yhub, conf) => {
       }
     })
   })
+  yhubServer.heartbeatInterval = setInterval(() => heartbeat(yhubServer), outdatedTimeout / 2)
   return yhubServer
 }
 
 let _idCnt = 0
+
+/**
+ * Names this process among the servers: with `WSUser.id` it is the id of a connection in
+ * presence. Short, because a connection is a member of a zset that redis keeps compact only
+ * while its members are short.
+ */
+const processId = random.uint32().toString(36)
 
 /**
  * @typedef {import('./stream.js').StreamSubscriber} SSubscriber
@@ -215,8 +247,9 @@ export class WSUser {
    * @param {{ userid: string }|null} authInfo - null for an anonymous connection
    * @param {boolean} gc
    * @param {Array<{ k: string, v: string }>} customAttributions
+   * @param {boolean} listed - false for a connection that asked to stay out of presence
    */
-  constructor (yhub, ws, docRef, permissions, authInfo, gc, customAttributions) {
+  constructor (yhub, ws, docRef, permissions, authInfo, gc, customAttributions, listed) {
     this.yhub = yhub
     /**
      * @type {uws.WebSocket<{ user: WSUser }>|null}
@@ -253,6 +286,18 @@ export class WSUser {
      * @type {number|null}
      */
     this.awarenessId = null
+    /**
+     * Whether presence lists this connection: it has a userid, and did not connect with
+     * `presence=false`.
+     */
+    this.listed = listed && this.userid !== null
+    /**
+     * This connection as presence holds it (see `redis/presence.js`), from the `open` of its
+     * websocket until `destroy` - null before, after, and for a connection that is not listed.
+     *
+     * @type {string|null}
+     */
+    this.presence = null
     this.isClosed = false
     this.isDestroyed = false
     /**
@@ -459,6 +504,13 @@ export class WSUser {
       this.awarenessId !== null && removeAwareness(this.yhub.stream, this.docRef, this.awarenessId).catch(err => {
         this.log.error({ err }, 'error removing awareness from redis')
       })
+      if (this.presence !== null) {
+        // what a failed call leaves behind expires, or is the worker's
+        writePresence(this.yhub.stream, this.docRef, [], [this.presence]).catch(err => {
+          this.log.error({ err }, 'error removing presence from redis')
+        })
+        this.presence = null
+      }
       if (!this.isClosed) {
         this.ws?.close()
       }
@@ -579,6 +631,8 @@ const registerWebsocketServer = (server, prefix, cors) => {
         if (!originAllowed(cors, origin, host, secFetchSite)) throw apiError(403, 'origin not allowed', { origin, host })
         const docRef = reqToDocRef(req)
         const gc = req.getQuery('gc') !== 'false' // default to true unless explicitly set to 'false'
+        // presence lists the connection unless it asks not to be listed
+        const listed = req.getQuery('presence') !== 'false'
         const customAttributions = parseCustomAttributionsParam(req.getQuery('customAttributions'))
         const { authInfo, permissions } = await resolvePermissions(yhub, req, 'document', docRef)
         const userid = authInfo?.userid ?? null
@@ -594,7 +648,7 @@ const registerWebsocketServer = (server, prefix, cors) => {
         if (aborted) return
         res.cork(() => {
           res.upgrade(
-            { user: new WSUser(yhub, null, docRef, permissions, authInfo, gc, customAttributions) },
+            { user: new WSUser(yhub, null, docRef, permissions, authInfo, gc, customAttributions, listed) },
             headerWsKey,
             headerWsProtocol,
             headerWsExtensions,
@@ -625,6 +679,12 @@ const registerWebsocketServer = (server, prefix, cors) => {
       // the initial sync waits for the client's sync step 1 - see `initialSync`.
       if (server.isDestroyed) {
         user.close(wsCloseDraining, 'server shutting down')
+      } else if (user.listed) {
+        user.presence = encodeConnection(/** @type {string} */ (user.userid), `${processId}-${user.id}`)
+        // what a failed call does not add, the next heartbeat adds
+        writePresence(yhub.stream, user.docRef, [user.presence], []).catch(err => {
+          user.log.error({ err }, 'error adding presence to redis')
+        })
       }
     },
     message: (ws, messageBuffer) => {

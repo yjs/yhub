@@ -2,7 +2,14 @@
 
 ## [Unreleased]
 
-..
+### New Features
+
+- **Who is connected: `yhub.getPresence(org, opts?)`.** The servers record which users are connected to which documents, and the method reads it: for a list of documents (`{ docs }`), for a whole org, or the changes since a cursor (`{ since }`, answered with `next` and with `full` when the caller has to start over). A user is present while a websocket that is authenticated as that user is connected; awareness plays no part. Presence is always recorded and there is no option that turns it off: a client that connects with the new websocket parameter `presence=false` is not listed, and neither is an anonymous connection. There is no REST endpoint and no permission: the method is for the code of whoever runs the hub. [API.md](API.md#yhubgetpresenceorg-opts) has the notes for operators, [proposals/presence-index.md](proposals/presence-index.md) the design. ([`src/redis/presence.js`](src/redis/presence.js))
+
+### Upgrading
+
+- **Upgrade the workers before the servers.** An org with an open websocket now has a `presence` task in its queue, with which a worker checks every `worker.taskDebounce` who is still connected. A worker of 0.12 leaves the task alone and logs `found unknown task type` once per org and `worker.taskDebounce`, and nothing removes the record of an org that everybody left until a worker of this release runs. To go back to 0.12, stop the servers of this release first and its workers once Redis holds no `<prefix>:presence_docs:*` key. ([DEPLOYMENT.md](DEPLOYMENT.md#7-run-the-worker))
+- **Redis holds two more kinds of keys:** `<prefix>:presence:{<org>}:<docid>:<branch>`, which expires 60 seconds after the last renewal, and `<prefix>:presence_docs:{<org>}`, which has no TTL and which the workers remove once everybody left the org. The layout version stays 2: no migration.
 
 ## [0.12.0]
 

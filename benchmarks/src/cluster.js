@@ -312,9 +312,14 @@ export class Cluster {
     return rows[0].n
   }
 
-  /** Number of compaction tasks of the running benchmark's org that are still queued. */
+  /**
+   * Number of compaction tasks of the running benchmark's org that are still queued. The org's
+   * presence task does not count: the queue holds one for as long as a client is connected.
+   */
   async pendingTasks () {
-    try { return await this.redis.xLen(keys.encodeTaskKey(org, config.dbs.redisPrefix)) } catch (_) { return 0 }
+    try {
+      return (await this.redis.xRange(keys.encodeTaskKey(org, config.dbs.redisPrefix), '-', '+') ?? []).filter(entry => entry.message.compact != null).length
+    } catch (_) { return 0 }
   }
 
   /**

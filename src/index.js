@@ -12,6 +12,7 @@ import * as worker from './worker.js'
 import * as clock from './redis/clock.js'
 import * as global from './redis/global.js'
 import { readAwareness, encodeAwarenessUpdate } from './redis/awareness.js'
+import { readPresence } from './redis/presence.js'
 import { createComputePool } from './compute.js'
 import { stampContentMap } from './y-utils.js'
 import { AuthPlugin } from './auth.js'
@@ -401,6 +402,39 @@ export class YHub {
    */
   getTombstones (org, filters) {
     return this.persistence.retrieveTombstones(org, filters)
+  }
+
+  /**
+   * Which users are connected to which documents of `org`, by `userid`. A user is present in a
+   * document while a websocket that is authenticated as that user is connected to it, unless it
+   * connected with `presence=false`. Awareness plays no part: a connection that never sent a
+   * state is listed, an anonymous one, a REST request and an agent are not.
+   *
+   * - With `docs`: one entry per document, in that order. `userids` is empty if nobody is
+   *   present. The answer has no `next` and no `full`.
+   * - Without options: every document in which somebody is present. `full` is true.
+   * - With `since`, the `next` of an earlier answer: the documents whose presence changed after
+   *   it, each with everybody who is present. A document that emptied has no userids. If the
+   *   changes cannot answer the cursor - it is older than `redis.minMessageLifetime`, or redis
+   *   lost the index - `full` is true and the answer is every document with somebody present:
+   *   whatever the caller held before is void.
+   *
+   * `next` is a string to store and hand back, not a time. The users of a server that died
+   * leave the answers for `docs`, and those with `full`, 30 seconds after its last heartbeat. A
+   * caller that follows with `since` is told once a worker checked the org, 60 seconds after
+   * that heartbeat at the earliest and `worker.taskDebounce` later at the latest.
+   *
+   * There is no permission: the method is for the code of whoever runs the hub. See "Presence"
+   * in API.md for what that code owes the users.
+   *
+   * @param {string} org
+   * @param {object} [opts]
+   * @param {Array<{ docid: string, branch: string }>} [opts.docs]
+   * @param {string} [opts.since]
+   * @return {Promise<{ docs: Array<{ docid: string, branch: string, userids: Array<string> }>, next?: string, full?: boolean }>}
+   */
+  getPresence (org, opts) {
+    return readPresence(this.stream, org, opts)
   }
 
   /**

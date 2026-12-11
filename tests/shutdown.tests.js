@@ -9,7 +9,7 @@ import * as utils from './utils.js'
 
 // not TEST_PORT + 1: that one is the auth suite's hub, and uws binds a port that is already taken
 // without an error (SO_REUSEPORT) - two hubs on it would silently split the connections
-const shutdownPort = utils.testHubPort(-1)
+const shutdownPort = utils.testHubPort(17)
 
 /**
  * Retried every 100ms until the server listens.

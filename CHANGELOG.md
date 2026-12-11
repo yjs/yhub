@@ -11,6 +11,10 @@
 - **Upgrade the workers before the servers.** An org with an open websocket now has a `presence` task in its queue, with which a worker checks every `worker.taskDebounce` who is still connected. A worker of 0.12 leaves the task alone and logs `found unknown task type` once per org and `worker.taskDebounce`, and nothing removes the record of an org that everybody left until a worker of this release runs. To go back to 0.12, stop the servers of this release first and its workers once Redis holds no `<prefix>:presence_docs:*` key. ([DEPLOYMENT.md](DEPLOYMENT.md#7-run-the-worker))
 - **Redis holds two more kinds of keys:** `<prefix>:presence:{<org>}:<docid>:<branch>`, which expires 60 seconds after the last renewal, and `<prefix>:presence_docs:{<org>}`, which has no TTL and which the workers remove once everybody left the org. The layout version stays 2: no migration.
 
+### Development
+
+- **The servers of the test suite have ports of their own:** 32 per worktree from `TEST_PORT` on, in 20000-21023, which `npm run dev:up` writes. They used to reach into the port block of the next worktree, and `utils.testHubPort(n)` now throws for a port outside the 32. Without a `TEST_PORT` the suite listens on 20000-20031. ([`scripts/dev-env.js`](scripts/dev-env.js))
+
 ## [0.12.0]
 
 > **Upgrading:** this release cannot run next to 0.11, because the redis keys changed. Update the

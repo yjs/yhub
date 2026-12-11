@@ -1,6 +1,6 @@
 # Presence index: which users are connected to which documents
 
-- Status: testing
+- Status: implemented
 - Created: 2026-12-09
 - Last updated: 2026-12-10
 
@@ -177,6 +177,13 @@ of 32 bits in base 36, so that a member stays short (§3).
 - **Every 15 s:** it walks `server.users`, groups the connections by document, and renews them
   with one call per document, all in one pipeline. This is the one new timer (§8).
 - **A call that fails** is logged. Nothing is retried: the next heartbeat sends the same again.
+- **While Redis is not ready, no heartbeat is sent.** node-redis would queue the round until
+  Redis is back, and every round meanwhile would queue another, with connections that the
+  server closed since. The round after one that was not sent comes after T / 6, 5 s, instead
+  of 15 s: the connections of the server are back that soon after Redis is. An open and a
+  close are still sent, and wait in that queue: each is one call, and they arrive in their
+  order. On a cluster the client stays ready while one node is unreachable, so the heartbeats
+  of that node's orgs still queue, and are sent when the node is back.
 - **A server that shuts down** closes its sockets, which removes them. What a crash leaves
   behind is the worker's.
 
@@ -411,13 +418,14 @@ const poll = async () => {
 
 | | |
 |---|---|
-| New timer | One per server process. Every `outdatedTimeout` / 2 it renews its connections. It stops when the server is destroyed |
+| New timer | One per server process. Every `outdatedTimeout` / 2 it renews its connections. After a round that was not sent, because Redis was not ready, it comes again after `outdatedTimeout` / 6. It stops when the server is destroyed |
 | No new timer in the worker | A presence task waits `taskDebounce`, like every task |
 | New comparisons, in JavaScript | A score against the Redis `TIME` − `outdatedTimeout`: present or not. A score against `TIME` − 2 × `outdatedTimeout`: clean up or not. A cursor against `TIME` − `minMessageLifetime`: the changes or everything |
 | New comparisons, in Redis | A score against 2 × `outdatedTimeout`, in the trim. A negative stamp against `minMessageLifetime` |
 | New TTL | A document's zset: 2 × `outdatedTimeout` |
 
-Nothing waits and nothing is retried.
+Nothing waits, and no call is retried. A heartbeat that was not sent is not kept: the next
+round, which comes sooner, sends what the server holds then.
 
 ## 9. Measurements
 
@@ -480,8 +488,8 @@ into the past, and deletes a document's zset where its TTL would have. It adds:
     task. Both recur, and both end with the index.
 17. Real websockets on a real server, with a worker, `taskDebounce` of 300 ms and
     `minMessageLifetime` of 3 s: an open, a second user, a second tab, `presence=false`, an
-    anonymous connection, the server's heartbeat, a connection that a dead server left, and
-    the closes. Once everybody left, Redis holds no key of the org, and the org is not listed
+    anonymous connection, the server's heartbeat, which sends nothing while Redis is not
+    ready, a connection that a dead server left, and the closes. Once everybody left, Redis holds no key of the org, and the org is not listed
     for the workers.
 
 **A random walk against a model.** Three servers open, renew and close the connections of

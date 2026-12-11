@@ -30,9 +30,11 @@ npm run start:worker
 **Every worktree gets its own dev environment.** `scripts/dev-env.js` derives a block of 16
 host ports from a hash of the worktree path (range 4416-4927, claimed in
 `~/.cache/yhub/dev-ports/`), writes them into the managed section at the bottom of `.env`, and
-starts a compose project named after the worktree. Several worktrees can therefore run their
-databases and test suites at the same time without sharing anything. Anything you write
-*above* the managed marker in `.env` is preserved.
+starts a compose project named after the worktree. The servers of the test suite get 32 ports
+per worktree in a range of their own (20000-21023): `TEST_PORT` is the first, and a test that
+starts a hub takes one of the others with `utils.testHubPort(n)`. Several worktrees can
+therefore run their databases and test suites at the same time without sharing anything.
+Anything you write *above* the managed marker in `.env` is preserved.
 
 ### Testing
 `npm test` provisions the dev environment first (via the `pretest` hook), so no manual setup is

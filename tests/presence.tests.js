@@ -773,7 +773,16 @@ export const testPresenceFollowsTheWebsocket = async _tc => {
   // the heartbeat of the server renews its connections
   await age(hub, 'd1', T + 1000)
   t.compare(await present(), [])
-  await heartbeat(/** @type {import('../src/server.js').YHubServer} */ (/** @type {unknown} */ (hub.server)))
+  const server = /** @type {import('../src/server.js').YHubServer} */ (/** @type {unknown} */ (hub.server))
+  // not while redis is not ready: node-redis would queue the round, and every round after it
+  Object.defineProperty(hub.stream.redis, 'isReady', { value: false, configurable: true })
+  try {
+    t.assert(heartbeat(server) === null, 'a heartbeat that redis is not ready for is not sent')
+  } finally {
+    delete /** @type {any} */ (hub.stream.redis).isReady
+  }
+  t.compare(await present(), [], 'and renews nothing')
+  await heartbeat(server)
   t.compare(await present(), ['alice', 'bob'])
   const [oldest] = await redis.zRangeWithScores(presenceKey(hub, 'd1'), 0, 0)
   t.assert(oldest.score > await hub.stream.getTime(org) - 5000)

@@ -105,11 +105,12 @@ export class YHubServer {
      */
     this.users = new Set()
     /**
-     * The heartbeat of presence, from the moment the server listens until it is destroyed.
+     * The timer of the next heartbeat of presence (see `scheduleHeartbeat`), from the moment the
+     * server listens until it is destroyed.
      *
-     * @type {ReturnType<typeof setInterval>|null}
+     * @type {ReturnType<typeof setTimeout>|null}
      */
-    this.heartbeatInterval = null
+    this.heartbeatTimeout = null
     this.isDestroyed = false
   }
 
@@ -124,7 +125,7 @@ export class YHubServer {
   async destroy ({ drainMs = 0 } = {}) {
     if (this.isDestroyed) return
     this.isDestroyed = true
-    this.heartbeatInterval !== null && clearInterval(this.heartbeatInterval)
+    this.heartbeatTimeout !== null && clearTimeout(this.heartbeatTimeout)
     this.listenSocket !== null && uws.us_listen_socket_close(this.listenSocket)
     this.users.forEach(user => user.close(wsCloseDraining, 'server shutting down'))
     await waitUntil(drainMs, () => this.users.size === 0)
@@ -134,16 +135,30 @@ export class YHubServer {
 
 /**
  * The heartbeat of presence (see `redis/presence.js`): renew the connections of `server` that
- * presence lists, with one call per document. A round that fails is logged, and nothing is
- * retried: the next round sends the same again.
+ * presence lists, with one call per document. Null while redis is not ready: the round is not
+ * sent then. One that fails is logged, and nothing is retried: the next round sends the same
+ * again.
  *
  * @internal
  * @param {YHubServer} server
+ * @return {Promise<unknown>|null}
  */
 export const heartbeat = server => renewPresence(
   server.yhub.stream,
   array.from(server.users).flatMap(user => user.presence === null ? [] : [{ docRef: user.docRef, connection: user.presence }])
-).catch(err => log.error({ err }, 'error renewing presence'))
+)?.catch(err => log.error({ err }, 'error renewing presence')) ?? null
+
+/**
+ * The one timer of presence: a heartbeat after `delay` ms, which arms the timer again - with
+ * `outdatedTimeout` / 2, or with a third of that after a round that was not sent, so that the
+ * connections of `server` are back that soon after redis is.
+ *
+ * @param {YHubServer} server
+ * @param {number} delay
+ */
+const scheduleHeartbeat = (server, delay) => {
+  server.heartbeatTimeout = setTimeout(() => scheduleHeartbeat(server, heartbeat(server) === null ? outdatedTimeout / 6 : outdatedTimeout / 2), delay)
+}
 
 /**
  * @param {import('./index.js').YHub} yhub
@@ -178,7 +193,7 @@ export const createYHubServer = async (yhub, conf) => {
       }
     })
   })
-  yhubServer.heartbeatInterval = setInterval(() => heartbeat(yhubServer), outdatedTimeout / 2)
+  scheduleHeartbeat(yhubServer, outdatedTimeout / 2)
   return yhubServer
 }
 

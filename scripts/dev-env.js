@@ -35,6 +35,10 @@ const blockSize = 16
 // port range (32768+), so that outgoing connections never squat an allocated block
 const rangeStart = number.parseInt(env.getConf('dev-port-start') || '4416')
 const numBlocks = number.parseInt(env.getConf('dev-port-blocks') || '32')
+// the servers of the test suite (`tests/utils.js`) need more ports than a block has left: every
+// block gets `testPorts` of them in a range of its own, from `testRangeStart` on
+const testRangeStart = 20000
+const testPorts = 32
 const claimDir = path.join(os.homedir(), '.cache/yhub/dev-ports')
 const marker = '# --- managed by scripts/dev-env.js - everything below is overwritten ---'
 
@@ -165,6 +169,8 @@ const clusterPorts = [0, 1, 2].map(i => base + 10000 + i)
 const withCluster = env.hasParam('--cluster') || env.getConf('test-cluster') === 'true'
 // the primary, its replica and the three sentinels of `npm run test:sentinel`, in the same range
 const sentinelPorts = [0, 1, 2, 3, 4].map(i => base + 10010 + i)
+// the first port of the test suite's servers
+const testPort = testRangeStart + (base - rangeStart) / blockSize * testPorts
 const withSentinel = env.hasParam('--sentinel') || env.getConf('test-sentinel') === 'true'
 const profiles = [...(withCluster ? ['--profile', 'cluster'] : []), ...(withSentinel ? ['--profile', 'sentinel'] : [])]
 
@@ -186,7 +192,7 @@ writeEnv([
   ['YHUB_S3_ENDPOINT', 'http://localhost'],
   ['YHUB_S3_PORT', base + 3],
   // the test suite: its database on the same server, its redis cluster and sentinels
-  ['TEST_PORT', base + 8],
+  ['TEST_PORT', testPort],
   ['TEST_POSTGRES_DATABASE', 'yhub-testing'],
   ...clusterPorts.map((port, i) => /** @type {[string, number]} */ ([`TEST_REDIS_CLUSTER_PORT_${i}`, port])),
   ...sentinelPorts.map((port, i) => /** @type {[string, number]} */ ([`TEST_REDIS_SENTINEL_PORT_${i}`, port]))
@@ -275,4 +281,4 @@ if (env.hasParam('--release')) {
   release(base)
 }
 
-console.log(`${project}: ports ${base}-${base + blockSize - 1}`)
+console.log(`${project}: ports ${base}-${base + blockSize - 1}, test servers ${testPort}-${testPort + testPorts - 1}`)

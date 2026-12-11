@@ -48,7 +48,12 @@ for (const table of ['yhub_ydoc_v1', 'yhub_ydoc_tombstones_v1', 'yhub_ydoc_versi
   await sql`DELETE from ${sql(table)}`
 }
 
-const yhubPort = number.parseInt(env.getConf('test-port') || '4424')
+const yhubPort = number.parseInt(env.getConf('test-port') || '20000')
+/**
+ * The ports of the suite's servers: `TEST_PORT`, where the shared hub listens, and the ones
+ * after it. `scripts/dev-env.js` gives every worktree that many (`testPorts` there).
+ */
+const testPorts = 32
 
 /**
  * The redis mode the suite runs against: a single node, a redis cluster (`npm run test:cluster`),
@@ -107,11 +112,15 @@ export const redisEnv = {
 
 /**
  * Port for an additional test hub. Every test that spins up its own hub must use a distinct
- * `n`, so that concurrent test runs in other worktrees never collide.
+ * `n`. It throws for an `n` outside the suite's ports: that port is another worktree's, and uws
+ * binds a port that is taken without an error.
  *
- * @param {number} n - 1-16, -1 or -2
+ * @param {number} n - 1 to 31, or 0 for the port of the shared hub
  */
-export const testHubPort = n => yhubPort + n
+export const testHubPort = n => {
+  if (!(n >= 0 && n < testPorts)) throw new Error(`testHubPort(${n}): the suite has the ports 0 to ${testPorts - 1}`)
+  return yhubPort + n
+}
 
 /**
  * Side channel for the custom api test endpoints defined below.

@@ -1951,6 +1951,8 @@ is present while its last renewal is at most 30 seconds old (the `outdatedTimeou
   users of the dead server.
 * A server that stalls for more than 15 seconds, or cannot reach Redis for that long, loses its
   users from the answers until its next renewal, which is announced to a caller with `since`.
+  While Redis is not ready a server tries every 5 seconds, so its users are back that soon after
+  Redis is.
 
 **There is no permission.** The method is for the code of whoever runs the hub, and there is no
 REST endpoint. What that code owes the users:

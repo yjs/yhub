@@ -256,13 +256,18 @@ export const writePresence = async (stream, docRef, add, remove) => {
 }
 
 /**
- * The heartbeat of a server: renew its connections, with one call per document.
+ * The heartbeat of a server: renew its connections, with one call per document. While redis is
+ * not ready nothing is sent, and the answer is null: node-redis would queue the round until
+ * redis is back, and each round meanwhile would queue another - with connections that the
+ * server closed since.
  *
  * @internal
  * @param {Stream} stream
  * @param {Array<{ docRef: DocRef, connection: string }>} connections
+ * @return {Promise<unknown>|null}
  */
-export const renewPresence = async (stream, connections) => {
+export const renewPresence = (stream, connections) => {
+  if (!stream.redis.isReady) return null
   /**
    * @type {Map<string, { docRef: DocRef, add: Array<string> }>}
    */
@@ -270,7 +275,7 @@ export const renewPresence = async (stream, connections) => {
   connections.forEach(({ docRef, connection }) => {
     map.setIfUndefined(docs, keys.encodePresenceKey(docRef, stream.prefix), () => ({ docRef, add: /** @type {Array<string>} */ ([]) })).add.push(connection)
   })
-  await promise.all(array.from(docs.values()).map(({ docRef, add }) => writePresence(stream, docRef, add, [])))
+  return promise.all(array.from(docs.values()).map(({ docRef, add }) => writePresence(stream, docRef, add, [])))
 }
 
 /**

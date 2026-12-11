@@ -10,7 +10,7 @@ import { createComputePool, isComputeQueueFull } from '../src/compute.js'
 import { createContentMap } from '../src/y-utils.js'
 import * as utils from './utils.js'
 
-const queueFullPort = utils.testHubPort(-2)
+const queueFullPort = utils.testHubPort(18)
 
 // no compute thread and no queue: every task this hub offloads is rejected as COMPUTE_QUEUE_FULL
 await utils.createTestHub({

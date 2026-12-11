@@ -103,8 +103,10 @@ When a client sends an update:
    document open pulls the stream up to that id and sends the update to its clients
 3. A task is queued for the worker to persist the update
 
-Presence (awareness) is not on that stream. Redis holds its current state per document, and each
-state is stamped with the `userid` of the connection that wrote it.
+Awareness is not on that stream. Redis holds its current state per document, and each
+state is stamped with the `userid` of the connection that wrote it. Next to it, Redis holds which
+users are connected to which documents
+([`yhub.getPresence`](./API.md#yhubgetpresenceorg-opts)).
 
 Every key of an org carries the Redis Cluster hash tag `{<org>}` (the braces are part of the key),
 so y/hub runs on a single node and on a cluster alike. See
@@ -274,7 +276,7 @@ const docPermissions = {
   rw: {
     type: 'permissions:document:v1',
     ydoc: 'cru-',         // positional crud mask, '-' denies: r = read/sync, u = write (c/d reserved, do nothing yet)
-    awareness: '-ru-',    // r = receive presence, u = broadcast own (c/d reserved)
+    awareness: '-ru-',    // r = receive awareness, u = broadcast own (c/d reserved)
     history: { from: 0, version: 'crud' }, // from-ray, unix ms (0 grants the full history), named versions within it
     endpoint: { '*': 'crud' } // rest endpoints + the websocket route ('ws'), '*' = fallback
   },

@@ -59,20 +59,20 @@ requires ydoc `r` and `endpoint.ws` `r`, and `gc=false` additionally requires fu
 caller (see [Anonymous callers](#contracts)) may not hold the write — ydoc `u` together with
 `endpoint.ws` `u` — because attributions carry the userid, so that upgrade is refused with `401`
 after the permission check. After the upgrade each message is gated by its own facets: doc
-updates require ydoc `u` and `endpoint.ws` `u`, presence broadcasts awareness `u` alone (each
+updates require ydoc `u` and `endpoint.ws` `u`, awareness states awareness `u` alone (each
 dropped independently — a read-only connection with awareness `u` still broadcasts cursors), and
-presence is only relayed to connections holding awareness `r`.
+awareness states are only relayed to connections holding awareness `r`.
 
-Presence: the server holds the current awareness state of every client of a document (in Redis,
+Awareness: the server holds the current awareness state of every client of a document (in Redis,
 for 30 seconds after its last change — the `outdatedTimeout` of `@y/protocols/awareness`). A
-connecting client is sent the clients that are present. Every state is stamped with the `userid`
+connecting client is sent these states. Every state is stamped with the `userid`
 of the connection that wrote it (`null` for an anonymous one): `userid` is a reserved top-level
 property of an awareness state, and a client's own value is overwritten. A client can still write
 another client id's state, but that state then carries the writer's `userid`, so nobody can appear
 as another user. A state that is not a JSON object (`setLocalState('online')`, an array) has
 nowhere to hold the `userid` and is replaced by `{ userid }`.
 
-Who is connected: next to awareness, and independent of it, the server records which users are
+Presence: next to awareness, and independent of it, the server records which users are
 connected to which documents: every websocket of an authenticated user, from the moment it opens
 until it closes, whether or not it ever sent an awareness state.
 [`yhub.getPresence`](#yhubgetpresenceorg-opts) reads that. A connection that connects with
@@ -994,7 +994,7 @@ A **document** permission object carries the full facet vocabulary; the coarser 
 {
   type: 'permissions:document:v1',
   ydoc: 'cru-',                    // positional crud mask: r = read/sync, u = write (c/d reserved, inert)
-  awareness: '-ru-',               // presence: r = receive, u = broadcast own (c/d reserved, inert)
+  awareness: '-ru-',               // awareness: r = receive, u = broadcast own (c/d reserved, inert)
   history: { from: 0, rollback: true, prune: false, version: '-r--', publish: false }, // attributed history from `from` (unix ms, 0 = full), named versions within it
   delete: ['soft'],                // deletion kinds - never implied by a write mask
   endpoint: { '*': '-r--', comments: 'crud' } // rest endpoints + the websocket route ('ws'); '*' is the fallback entry
@@ -1021,7 +1021,7 @@ reserved for future use and currently grant nothing (deletion is granted solely 
 |---|---|
 | `ydoc` `r` | ws upgrade + sync (with `endpoint.ws` `r`), `GET /ydoc`, changeset/activity `?ydoc=`/`?delta=` |
 | `ydoc` `u` | ws doc updates (with `endpoint.ws` `u`), `PATCH /ydoc` `update` (creates the document when absent) — needs an identity, see [Anonymous callers](#contracts) |
-| `awareness` `r` / `u` | receiving / broadcasting presence (ws and `GET`/`PATCH /ydoc`) |
+| `awareness` `r` / `u` | receiving / broadcasting awareness (ws and `GET`/`PATCH /ydoc`). Not [`yhub.getPresence`](#yhubgetpresenceorg-opts), which has no permission |
 | `ydoc` / `awareness` `c`, `d` | nothing yet — reserved |
 | `history.from` | changeset/activity, clamped to the ray; `gc=false` needs `from: 0` |
 | `history.rollback` / `.prune` | `POST /rollback` / `POST /prune`, with range containment — rollback needs an identity |
@@ -1147,7 +1147,7 @@ permission objects — a SpiceDB/OpenFGA-backed plugin issues one
   `401 { code: 'unauthenticated' }` from `PATCH /ydoc` (with an `update`), `POST /rollback`, and
   at the websocket upgrade, always *after* the permission check (without `u` it is the ordinary
   `403`). Named versions are attributed the same way: `POST`/`PUT`/`PATCH /version` answer `401`
-  to an anonymous caller holding the `history.version` bits they need. Reads, presence (including an
+  to an anonymous caller holding the `history.version` bits they need. Reads, awareness (including an
   awareness-only `PATCH`), changeset/activity, prune, delete (recorded with `by: null`), and
   deleting a named version work anonymously when granted.
 
@@ -1167,7 +1167,7 @@ required `'rw'`); the websocket route (`ws`) resolves through `'*'`, so both row
 socket — a read-only one for `'r'`. Deliberately excluded: `rollback`, `prune`, `delete` — the old implicit
 "`rw` ⇒ rollback/delete" is gone; grant them by name (compose with `documentPermissionsUnion`). And
 deliberately included: awareness `'-ru-'` in the `'r'` row — read-only connections now broadcast
-presence, where the old blanket write gate silently swallowed their cursors.
+awareness, where the old blanket write gate silently swallowed their cursors.
 
 #### The request object
 
@@ -1431,7 +1431,7 @@ compute threads take over the level it has when they start.
 | `server.api` | `ApiSpec[]` | no | Custom rest endpoints served under `/{apiPrefix}/{name}/{version}/...`, next to the built-in ones. See [Custom API endpoints](#custom-api-endpoints). |
 | `server.apiPrefix` | `string` | no | First path segment under which all endpoints are served — built-in and custom rest endpoints plus the websocket route `/{apiPrefix}/ws/v1/...` — e.g. `'collaboration'` → `/collaboration/{name}/{version}/...`. A single path segment. Default: `'api'` |
 | `server.maxDocSize` | `number` | no | Maximum Ydoc size in bytes, used for WebSocket payload limits (`maxPayloadLength`, and `maxBackpressure` at 1.2x). Updates are never split across frames, so this must exceed the largest document — a client that sends a bigger frame is disconnected without a close frame (the client reports `1006`). One whose sync step 1 carries a state vector of 10% of it or more is closed with the permanent `1009`. Default: 500 MB |
-| `server.wsKeepAliveInterval` | `number \| null` | no | Milliseconds without a message to a client after which the server sends it an empty awareness message (zero entries — it carries no presence, so every connection gets it regardless of the awareness facet). Clients reconnect when they receive nothing for a while (`@y/websocket`: `socketTimeout`, 45 s), and websocket pings don't reach client code, so an idle document would reconnect-loop without it. `null` disables. Default: `20000` |
+| `server.wsKeepAliveInterval` | `number \| null` | no | Milliseconds without a message to a client after which the server sends it an empty awareness message (zero entries — it carries no state, so every connection gets it regardless of the awareness facet). Clients reconnect when they receive nothing for a while (`@y/websocket`: `socketTimeout`, 45 s), and websocket pings don't reach client code, so an idle document would reconnect-loop without it. `null` disables. Default: `20000` |
 | `server.maxVersionSize` | `number` | no | Maximum size of the client's part of a [named version](#versions) — the characters of its `name` plus the bytes of its lib0-any encoded `custom` data; larger writes answer `413`. Versions ride along in activity responses. Default: 64 KB |
 | `server.cors` | `object \| null` | no | Cross-origin resource sharing — see [CORS](#cors). **While this is unset, cross-origin browser access is closed**: no `Access-Control-*` header is sent, and cross-origin WebSocket upgrades and api requests are denied. Same-origin pages and non-browser clients are unaffected. |
 | `server.cors.origin` | `string \| string[]` | yes* | `'*'` for every origin, one origin, or an allowlist. An allowlist echoes back the request's `Origin` when it matches and sends `Vary: Origin`; a request from a non-matching origin is denied. An entry may start its host with `*.` — `https://*.example.com` matches every host under `example.com` but never the apex, and ports must be spelled out. Only wildcard a domain you own outright: `https://*.co.uk`-style public-suffix wildcards are accepted but allowlist every site under the suffix. |
@@ -1441,8 +1441,8 @@ compute threads take over the level it has when they start.
 | `server.cors.exposeHeaders` | `string[]` | no | `Access-Control-Expose-Headers` — response headers browser code may read. |
 | `server.cors.maxAge` | `number` | no | `Access-Control-Max-Age` in seconds (a non-negative integer; browsers cap it, e.g. Chrome at `7200`). Default: `3600` |
 | `worker` | `object \| null` | no | Background compaction worker config. Set to `null` to disable. |
-| `worker.taskConcurrency` | `number` | yes* | Maximum number of compaction tasks to process in parallel |
-| `worker.taskDebounce` | `number` | no | Milliseconds before a worker picks up a compaction task. Also the lease timeout: a task held by a crashed worker is claimed by another one within twice this time — a worker renews the lease of the tasks it is running, so this does not have to exceed the compaction time. Default: 120 000 |
+| `worker.taskConcurrency` | `number` | yes* | Maximum number of tasks to process in parallel. Besides the compaction tasks, the `presence` task of an org takes a slot while it runs |
+| `worker.taskDebounce` | `number` | no | Milliseconds before a worker picks up a compaction task. Also the lease timeout: a task held by a crashed worker is claimed by another one within twice this time — a worker renews the lease of the tasks it is running, so this does not have to exceed the compaction time. It is also how often a worker checks who is still connected to an org with open websockets (see [`yhub.getPresence`](#yhubgetpresenceorg-opts)). Default: 120 000 |
 | `worker.taskTimeout` | `number` | no | Milliseconds a compaction task may run. A task that exceeds it — stuck where it can't be killed, such as on a wedged S3 or PostgreSQL socket — is abandoned: the worker stops renewing its lease, so another worker reclaims the document instead of it staying leased forever. Its compute calls are bounded by `computePool.taskTimeout` on their own. Default: 1 800 000 (30 minutes) |
 | `worker.events.docUpdate` | `function` | no | Called with the merged document, just before it is persisted. See [Worker events](#worker-events). |
 | `worker.events.taskStart` | `function` | no | Called when a compaction task starts. See [Worker events](#worker-events). |
@@ -1499,7 +1499,8 @@ const yhub = await createYHub({
 
 Optional observability callbacks on `worker.events`, invoked by the compaction worker. Every
 payload identifies its document with **`docRef`** (`{ org, docid, branch }`) — that property was
-called `room` before 0.8.0.
+called `room` before 0.8.0. They cover compaction tasks only: the `presence` task of an org (see
+[`yhub.getPresence`](#yhubgetpresenceorg-opts)) calls none of them.
 
 | Event | Payload | When |
 |---|---|---|
@@ -1949,7 +1950,7 @@ is present while its last renewal is at most 30 seconds old (the `outdatedTimeou
 * A caller that follows with `since` is told once a worker checked the org: 60 seconds after that
   renewal at the earliest, and `worker.taskDebounce` later at the latest. Until then it holds the
   users of the dead server.
-* A server that stalls for more than 15 seconds, or cannot reach Redis for that long, loses its
+* A server that stalls for more than 15 seconds, or cannot reach Redis for that long, can lose its
   users from the answers until its next renewal, which is announced to a caller with `since`.
   While Redis is not ready a server tries every 5 seconds, so its users are back that soon after
   Redis is.
@@ -1998,8 +1999,8 @@ Behavior:
 
 * The handler's `ydoc` is a snapshot at task start; concurrent edits from other clients during the task are **not** merged back in. The handler's own edits are still distributed live.
 * `author` flows into the standard `insert` / `delete` content attributions, the same way the authenticated user-id does on the WS and REST paths. `customAttributions` entries become `insert:${k}` / `delete:${k}` attributions, matching the `customAttributions` shape accepted by `PATCH /api/ydoc/v1` and the WebSocket query param. `promptBy` is sugar for one such entry and is merged with any explicit `customAttributions`.
-* `displayedAuthor` is pre-seeded into the agent's awareness as `{ user: { name: displayedAuthor } }` so other clients can render the agent (cursor labels, presence panels). It is **never** recorded in the contentmap. The handler can replace or augment it with `awareness.setLocalState(...)`. Like every presence, the agent's state is stamped with a `userid`: its `author` (`null` without one).
-* On success, awareness is cleared after `clearAwareness` seconds (default `0` = immediately; `false` = don't clear). With `false`, the state stays for 30 seconds — presence that is not renewed expires. On any error — from the handler or from the underlying stream forwarding — awareness is cleared **immediately** regardless of `clearAwareness`, and the error is re-thrown from the returned promise.
+* `displayedAuthor` is pre-seeded into the agent's awareness as `{ user: { name: displayedAuthor } }` so other clients can render the agent (cursor labels, presence panels). It is **never** recorded in the contentmap. The handler can replace or augment it with `awareness.setLocalState(...)`. Like every awareness state, the agent's state is stamped with a `userid`: its `author` (`null` without one).
+* On success, awareness is cleared after `clearAwareness` seconds (default `0` = immediately; `false` = don't clear). With `false`, the state stays for 30 seconds — an awareness state that is not renewed expires. On any error — from the handler or from the underlying stream forwarding — awareness is cleared **immediately** regardless of `clearAwareness`, and the error is re-thrown from the returned promise.
 
 **Example**
 

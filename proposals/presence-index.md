@@ -2,7 +2,7 @@
 
 - Status: implemented
 - Created: 2026-12-09
-- Last updated: 2026-12-10
+- Last updated: 2026-12-11
 
 Implemented (§12), with three changes to the scripts of the prototype (appendix A). The checks
 of §9.1 are tests now. The numbers of §9 are the prototype's, and §9.2 has those of the scripts
@@ -269,7 +269,7 @@ A run that finds nothing stale stamps nothing, and no reader hears of it.
 - **No info line.** A run is logged at debug, and "picked up tasks" counts the compact tasks.
   A presence task comes back every `taskDebounce`, for every org with a websocket.
 
-**A worker of 0.12** claims the task, does not know its type, and leaves it. A visit hands it
+**A worker of 0.12.0** claims the task, does not know its type, and leaves it. A visit hands it
 to a worker again after `taskDebounce`. While such workers run, the cleanup comes later, and
 each of them logs a warning per visit. Upgrading the workers before the servers avoids both
 (§12).
@@ -489,8 +489,8 @@ into the past, and deletes a document's zset where its TTL would have. It adds:
 17. Real websockets on a real server, with a worker, `taskDebounce` of 300 ms and
     `minMessageLifetime` of 3 s: an open, a second user, a second tab, `presence=false`, an
     anonymous connection, the server's heartbeat, which sends nothing while Redis is not
-    ready, a connection that a dead server left, and the closes. Once everybody left, Redis holds no key of the org, and the org is not listed
-    for the workers.
+    ready, a connection that a dead server left, and the closes. Once everybody left, Redis
+    holds no key of the org, and the org is not listed for the workers.
 
 **A random walk against a model.** Three servers open, renew and close the connections of
 three users in four documents. They die right after a heartbeat and come back. 11 s, 22 s or
@@ -711,8 +711,8 @@ benchmarks has a `userid`, so every one is listed. Each cell has the passes in t
   documents is right after 30 s.
 - **A connection of a dead server stays in a document that another server holds** until the
   worker's run or a reader's cleanup. No read lists it after 30 s.
-- **A server that stalls** for more than 15 s, or cannot reach Redis for that long, loses its
-  users from the answers until its next heartbeat.
+- **A server that stalls** for more than 15 s, or cannot reach Redis for that long, can lose
+  its users from the answers until its next heartbeat.
 - **A read of everything grows with the org:** as many commands as documents (§9.4). It is not
   one snapshot: the documents are read after the index.
 - **A `userid` of more than about 50 bytes** costs three times the memory (§9.5).
@@ -781,7 +781,7 @@ everybody disconnected?
 | The org has an index ⇒ its queue holds a presence task | The script that creates the index enqueues the task. The script that completes the task enqueues the successor if the index exists. Redis replicates a script as one unit, so a failover has both or neither |
 | Only its completion removes the task | A run that fails, or that a worker abandons, leaves the task in the queue, and a visit hands it out again after `taskDebounce`. The other code that removes entries takes compact tasks: `dequeue`, and the discard of an entry that cannot be decoded |
 | The queue has a task ⇒ a worker visits the org | The server marks the org after the call that enqueued the task. If that flush is lost, the worker's cleanup scan finds the queue and lists the org. An org is unlisted only by the worker whose visit found no queue, and that worker looks again afterwards |
-| A visit ⇒ a run of this release | A worker of 0.12 claims the task and leaves it |
+| A visit ⇒ a run of this release | A worker of 0.12.0 claims the task and leaves it |
 
 **Measured:** one worker, `taskDebounce` of 10 s, `minMessageLifetime` of 60 s, after 30 s with
 one connection per org. Seconds after the close, or after the last heartbeat.
@@ -808,7 +808,7 @@ one connection per org. Seconds after the close, or after the last heartbeat.
 | Case | What stays | Until |
 |---|---|---|
 | No worker runs | The index, with every document that had a connection since the last run, 100 bytes each. The task, the queue, the listing. No zset of a document | A worker runs. Measured: 3.5 s after it started, with `minMessageLifetime` of 3 s. A document that a dead server held is listed as open until then |
-| Only workers of 0.12 run: an upgrade of the servers first, or a return to 0.12 | The same. And a warning per org and `taskDebounce` | A worker of this release runs. DEPLOYMENT.md has the order for both directions |
+| Only workers of 0.12.0 run: an upgrade of the servers first, or a return to 0.12.0 | The same. And a warning per org and `taskDebounce` | A worker of this release runs. DEPLOYMENT.md has the order for both directions |
 | The queue is deleted by hand while the org has an index. Or Redis evicts it under an `allkeys` policy, which DEPLOYMENT.md rules out | The index. It grows by every document that is opened: nothing enqueues a task, since the index exists. Measured: after another open and close the index held both documents and the org had no queue. The streams of the org are broken the same way: a stream that lost its compact task gets no new one | Somebody repairs the org. Deleting a queue is not supported |
 | The index is deleted by hand while the task stays | Two tasks | The index empties. Tested (§9.1, 16) |
 | The stamps are ahead of the Redis clock: a failover from a primary whose clock was ahead | A document that emptied | The skew later than otherwise. Measured: 8.5 s instead of 3.5 s with a skew of 5 s |
@@ -1112,7 +1112,7 @@ All of them are done, as planned unless a step says otherwise.
     parameters, and the notes of §11.7. DEPLOYMENT.md has:
     - the two keys, of which only the document's carries a TTL,
     - that presence is cleaned up by the workers, at the pace of `YHUB_WORKER_TASK_DEBOUNCE`,
-    - that the workers are upgraded before the servers, and the order for going back to 0.12
+    - that the workers are upgraded before the servers, and the order for going back to 0.12.0
       (§10.1).
 
     CHANGELOG.md has both under "Unreleased", and CLAUDE.md the module.

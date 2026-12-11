@@ -302,8 +302,10 @@ By storing non-GC snapshots at regular intervals, clients needing edit history c
 
 ### Architecture
 
-Compaction tasks live in one queue per org, and one global index lists the orgs that have tasks
-(design: [proposals/document-stream.md](./proposals/document-stream.md) §5).
+The workers' tasks live in one queue per org, and one global index lists the orgs that have tasks
+(design: [proposals/document-stream.md](./proposals/document-stream.md) §5). A queue holds one
+`compact` task per document with a live stream, and one `presence` task while the org has a
+presence index (see [Presence](#presence)).
 
 - **Task queue**: `{prefix}:task:{<org>}`, a Redis stream with the consumer group `worker`. Every
   task is in the group's pending list from the moment it is enqueued: the write hands it to the
@@ -328,6 +330,16 @@ A queue entry is `compact: <docid>:<branch>` (both uri-encoded). A worker reads 
 }
 ```
 
+The presence task of an org is the entry `presence: ""`, read as:
+
+```javascript
+{
+  type: 'presence',
+  org: string,
+  redisClock: string
+}
+```
+
 ### Task Lifecycle
 
 1. **Creation**: When a message arrives for a document with no existing stream, the same script adds a `compact` task to the org's queue. The process that wrote lists the org in the task index with its next flush, at most `redis.orgUpdatedFlushInterval` (1 s) later.
@@ -339,6 +351,8 @@ A queue entry is `compact: <docid>:<branch>` (both uri-encoded). A worker reads 
 7. **Unlisting**: A visit that finds the queue empty deletes it, and the worker removes the org from the index. It then looks at the queue once more and lists the org again if a task arrived in between
 
 A task whose worker died stops being renewed and is claimed by another worker within twice `taskDebounce`.
+
+A `presence` task is debounced, picked and claimed like a `compact` task. The write that creates the org's presence index enqueues it, its run checks who is still connected, and its completion enqueues the successor while the index exists (see [Presence](#presence)). So the queue of an org is not empty while presence lists a connection to it.
 
 The listing and the task are written by separate calls on different slots, so a process that dies between them can leave a task whose org is not listed. A cleanup repairs that: every 100th iteration of a worker scans about 1,000 keys of one Redis node for task queues and lists their orgs (`{prefix}:cleanup:{orgs}` holds the scan cursors). Until then the document's updates stay in its stream, readable but not compacted.
 
@@ -405,17 +419,26 @@ Every key of an org carries the Redis Cluster hash tag `{<org>}` — the braces 
 
 ### Awareness
 
-Presence is not on the document stream. Redis holds its current state per document, not its history:
+Awareness is not on the document stream. Redis holds its current state per document, not its history:
 
 - `{prefix}:aw:{<org>}:{docid}:{branch}`, a hash: clientid → `<clock>:<state json>`
 - `{prefix}:aw_updated:{<org>}:{docid}:{branch}`, a zset: clientid → the stamp of its last accepted change
 
-A write is accepted by the rule of y-protocols — a higher clock, or the same clock with null over non-null — inside one Lua script, so the echoes that clients send for every remote change they apply end there. Every state is stamped with the `userid` of whoever wrote it (`null` for an anonymous connection); a state that is not a JSON object is stored as an empty object. Both keys expire `outdatedTimeout` (30 s) after the last accepted change. A document with presence only has no stream and no compaction task.
+A write is accepted by the rule of y-protocols — a higher clock, or the same clock with null over non-null — inside one Lua script, so the echoes that clients send for every remote change they apply end there. Every state is stamped with the `userid` of whoever wrote it (`null` for an anonymous connection); a state that is not a JSON object is stored as an empty object. Both keys expire `outdatedTimeout` (30 s) after the last accepted change. A document with awareness only has no stream and no compaction task.
+
+### Presence
+
+Which users are connected to which documents ([`yhub.getPresence`](./API.md#yhubgetpresenceorg-opts), design: [proposals/presence-index.md](./proposals/presence-index.md)). It follows the websocket, not awareness: the server that holds a websocket of an authenticated user writes it, unless the websocket connected with `presence=false`.
+
+- `{prefix}:presence:{<org>}:{docid}:{branch}`, a zset: `<userid>:<connection id>` → the ms of the connection's last heartbeat. A server renews its connections every 15 s (`outdatedTimeout` / 2), and a connection is present while its heartbeat is newer than `outdatedTimeout` (30 s). The key expires 60 s after its last heartbeat.
+- `{prefix}:presence_docs:{<org>}`, a zset: document → the stamp of the last change of its presence, negative if that change left nobody connected. It lists the org's documents with connections, and it is the index of what changed after a cursor. It has no TTL.
+
+The servers write what they know and clean up nothing. While an org has a `presence_docs`, its task queue holds one `presence` task, and a worker runs it every `worker.taskDebounce`: it removes the connections without a heartbeat for 60 s, which a server that died left behind, marks the documents that emptied, and forgets a document `redis.minMessageLifetime` after it emptied. The run that leaves `presence_docs` empty enqueues no successor.
 
 ### Message Lifecycle
 
 1. Messages added to document streams via `XADD`. The same script publishes the entry's id on the document's sharded pub/sub channel, `{prefix}:notify:{<org>}:{docid}:{branch}`
-2. A server that has the document open pulls the stream up to the announced id (`XREAD` without `BLOCK`) and sends what is new to its clients. Presence is announced on the same channel and pulled the same way
+2. A server that has the document open pulls the stream up to the announced id (`XREAD` without `BLOCK`) and sends what is new to its clients. Awareness is announced on the same channel and pulled the same way
 3. Messages retained for minimum lifetime (default: 1 minute)
 4. Trimmed during compaction based on age
 

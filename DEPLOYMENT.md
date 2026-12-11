@@ -42,13 +42,13 @@ Configure Redis / Valkey with the `volatile-lru` eviction policy:
 maxmemory-policy volatile-lru
 ```
 
-y/hub sets an expiry only on cached HTTP API responses, on presence
-(awareness), which clients send again every 15 seconds, and on the connections
-of a document (`<prefix>:presence:{<org>}:...`, see
+y/hub sets an expiry only on cached HTTP API responses, on awareness, which
+clients send again every 15 seconds, and on presence: the connections of a
+document (`<prefix>:presence:{<org>}:...`, see
 [`yhub.getPresence`](API.md#yhubgetpresenceorg-opts)), which the servers write
 again every 15 seconds. Update streams, task queues and the org indexes are
 written without a TTL, so `volatile-lru` reclaims memory from the cache, from
-presence and from the connections while leaving them untouched.
+awareness and from presence while leaving them untouched.
 
 `<prefix>:presence_docs:{<org>}`, the list of an org's documents with
 connections, has no TTL either. The workers empty it: about a minute after the
@@ -218,7 +218,7 @@ node node_modules/@y/hub/bin/migrate-redis.js   # where @y/hub is installed as a
 ```
 
 It renames the document streams and quarantines, moves the tasks into per-org queues, drops
-presence from the streams, rewrites the stamps of the updated-orgs index (a cursor of
+awareness from the streams, rewrites the stamps of the updated-orgs index (a cursor of
 `GET /updated/v1` stays valid) and drops the response cache. It logs what it moved and exits with
 0. It exits with 1 if it could not migrate a key, which happens when a key of the new layout
 exists for the same document. It logs both keys, and the new release does not start until a later
@@ -334,7 +334,7 @@ const documentPermissions = access => access == null
   : {
       type: 'permissions:document:v1',
       ydoc: access.write ? 'cru-' : '-r--', // positional crud mask: create/read/update/delete
-      awareness: '-ru-',                    // r = receive presence, u = broadcast own
+      awareness: '-ru-',                    // r = receive awareness, u = broadcast own
       history: { from: 0 },                 // from-ray, unix ms; 0 = full history
       delete: [],                           // deletion kinds granted by name, e.g. ['soft']
       endpoint: { '*': access.write ? 'crud' : '-r--' }  // rest endpoints + the websocket route ('ws'), '*' = fallback
@@ -486,14 +486,14 @@ after a server died. While no worker runs, the record stays. It lists
 documents, not users: who is connected expires by itself after 60 seconds.
 
 **Upgrade the workers before the servers.** Only a server of this release
-enqueues a `presence` task. A worker of 0.12 does not know the type: it leaves
+enqueues a `presence` task. A worker of 0.12.0 does not know the type: it leaves
 the task in the queue and logs `found unknown task type, leaving it for another
 worker` every `YHUB_WORKER_TASK_DEBOUNCE`, once per org with an open websocket,
 until a worker of this release takes the task. Where one process runs both
 (`bin/yhub.js`), that lasts as long as the rolling upgrade.
 
-**Going back to 0.12:** stop the servers of this release first, and its workers
-once no key matches `<prefix>:presence_docs:*`. A worker of 0.12 never removes
+**Going back to 0.12.0:** stop the servers of this release first, and its workers
+once no key matches `<prefix>:presence_docs:*`. A worker of 0.12.0 never removes
 that key, nor the `presence` task, and logs the warning above for as long as the
 task exists.
 

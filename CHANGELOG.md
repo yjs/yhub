@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.1]
+
 ### New Features
 
 - **Who is connected: `yhub.getPresence(org, opts?)`.** The servers record which users are connected to which documents, and the method reads it: for a list of documents (`{ docs }`), for a whole org, or the changes since a cursor (`{ since }`, answered with `next` and with `full` when the caller has to start over). A user is present while a websocket that is authenticated as that user is connected; awareness plays no part. Presence is always recorded and there is no option that turns it off: a client that connects with the new websocket parameter `presence=false` is not listed, and neither is an anonymous connection. There is no REST endpoint and no permission: the method is for the code of whoever runs the hub. [API.md](API.md#yhubgetpresenceorg-opts) has the notes for operators, [proposals/presence-index.md](proposals/presence-index.md) the design. ([`src/redis/presence.js`](src/redis/presence.js))
